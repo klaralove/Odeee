@@ -1,0 +1,6 @@
+{
+  "name": "Course Reader",
+  "description": "Voice-controlled Chrome extension side panel and local companion server that reads course pages, PDFs, and EPUBs aloud with Gemini text cleaning, Gemini TTS with device voice fallback, and spoken explanations.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

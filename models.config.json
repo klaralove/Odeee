@@ -1,0 +1,5 @@
+{
+  "CLEANUP_MODEL": "gemini-3.1-flash-lite",
+  "EXPOUND_MODEL": "gemini-4-hydrogen",
+  "VOICE_STYLE": "Read the following like a calm, warm podcast host explaining a course to a friend. Natural pace. Slight pauses at commas and full stops. Do not sound like a news announcer."
+}
