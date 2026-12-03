@@ -9,6 +9,8 @@ interface MascotProps {
   expoundActive?: boolean;
   quizCompleted?: boolean;
   buttonHovered?: boolean;
+  isSad?: boolean;
+  isHappy?: boolean;
 }
 
 export type MascotExpression =
@@ -18,13 +20,18 @@ export type MascotExpression =
   | 'thinking'
   | 'answering'
   | 'paused'
-  | 'happy';
+  | 'happy'
+  | 'sad';
 
 function resolveMascotExpression(
   status: ReaderStatus,
   expoundActive: boolean,
-  quizCompleted: boolean
+  quizCompleted: boolean,
+  isSad: boolean,
+  isHappy: boolean
 ): MascotExpression {
+  if (isSad) return 'sad';
+  if (isHappy) return 'happy';
   if (status === 'reading') return 'reading';
   if (status === 'searching' || status === 'expounding') return 'thinking';
   if (status === 'finished' || quizCompleted) return 'happy';
@@ -49,6 +56,13 @@ function computeMouthPaths(
 } {
   const o = Math.max(0, Math.min(1, openness));
   if (o < 0.08) {
+    if (expression === 'sad') {
+      return {
+        mouthD: 'M 112 135 Q 130 115 148 135',
+        closed: true,
+        tongueD: null,
+      };
+    }
     if (buttonHovered && expression === 'idle') {
       return {
         mouthD: 'M 104 120 Q 130 152 156 120',
@@ -129,6 +143,8 @@ export function Mascot({
   expoundActive = false,
   quizCompleted = false,
   buttonHovered = false,
+  isSad = false,
+  isHappy = false,
 }: MascotProps) {
   const bodyGroupRef = useRef<SVGGElement | null>(null);
   const mouthPathRef = useRef<SVGPathElement | null>(null);
@@ -142,7 +158,7 @@ export function Mascot({
   const [mouseOffset, setMouseOffset] = useState({ x: 0, y: 0 });
   const bobStartRef = useRef(0);
 
-  const expression = resolveMascotExpression(status, expoundActive, quizCompleted);
+  const expression = resolveMascotExpression(status, expoundActive, quizCompleted, isSad, isHappy);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -441,8 +457,26 @@ export function Mascot({
               />
             </g>
           )}
+          {expression === 'sad' && (
+            <g>
+              <path
+                d="M 95 76 Q 106 82 117 76"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.8"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 143 76 Q 154 82 165 76"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.8"
+                strokeLinecap="round"
+              />
+            </g>
+          )}
 
-          {expression === 'idle' && !isHovered && !buttonHovered ? (
+          {expression === 'idle' && !isHovered && !buttonHovered && !isSad ? (
             <g ref={leftEyeGroupRef} style={{ transform: `translate(${mouseOffset.x}px, ${mouseOffset.y}px)` }}>
               <path
                 d="M 96 98 Q 106 105 116 98"
