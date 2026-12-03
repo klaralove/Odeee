@@ -6,11 +6,10 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "NODE_ENV=production tsx server.ts",
-    "build": "vite build && tsx scripts/build-extension.ts",
+    "build": "vite build",
     "build:web": "vite build",
-    "build:extension": "tsx scripts/build-extension.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist extension server.js",
+    "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
