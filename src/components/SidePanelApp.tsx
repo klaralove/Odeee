@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Calendar,
+  Check,
+  ChevronDown,
   ExternalLink,
   FileText,
+  Gauge,
   Globe,
   Headphones,
   Link2,
@@ -13,7 +17,9 @@ import {
   Moon,
   Pause,
   Play,
+  Plus,
   RotateCcw,
+  Search,
   Settings2,
   SkipBack,
   SkipForward,
@@ -22,6 +28,9 @@ import {
   Sun,
   Timer,
   Upload,
+  Volume2,
+  Wrench,
+  X,
 } from 'lucide-react';
 import {
   auth,
@@ -180,6 +189,13 @@ export function SidePanelApp({
   const [micPermissionDenied, setMicPermissionDenied] = useState(false);
   const [requestingMicPermission, setRequestingMicPermission] = useState(false);
 
+  const [showSourceMenu, setShowSourceMenu] = useState(false);
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
+  const [showSpeedMenu, setShowSpeedMenu] = useState(false);
+  const [showVoiceMenu, setShowVoiceMenu] = useState(false);
+  const [showSectionSearch, setShowSectionSearch] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+
   const [startQuery, setStartQuery] = useState('');
   const [courseUrlInput, setCourseUrlInput] = useState('');
   const [showUrlBar, setShowUrlBar] = useState(false);
@@ -272,6 +288,33 @@ export function SidePanelApp({
   unfinishedCoursesRef.current = unfinishedCourses;
   quizQuestionsRef.current = quizQuestions;
   quizIndexRef.current = quizIndex;
+
+  // Close open dropdown menus on outside click or Escape
+  useEffect(() => {
+    if (!showSourceMenu && !showToolsMenu && !showSpeedMenu && !showVoiceMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-dropdown-root="true"]')) return;
+      setShowSourceMenu(false);
+      setShowToolsMenu(false);
+      setShowSpeedMenu(false);
+      setShowVoiceMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSourceMenu(false);
+        setShowToolsMenu(false);
+        setShowSpeedMenu(false);
+        setShowVoiceMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showSourceMenu, showSpeedMenu, showToolsMenu, showVoiceMenu]);
 
   // Observe Firebase Google authentication state
   useEffect(() => {
@@ -2463,16 +2506,16 @@ export function SidePanelApp({
 
   return (
     <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[#FFFFFF] text-[#111111] border-l-2 border-[#111111] overflow-y-auto">
-      {/* Compact Top Utility Row */}
-      <div className="px-4 pt-3 pb-1 flex items-center justify-between gap-2 shrink-0">
+      {/* Clean Top Utility Header */}
+      <div className="px-4 pt-3 pb-1.5 flex items-center justify-between gap-2 shrink-0 relative z-30">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="font-heading text-base font-bold truncate">
-            {isExtension ? 'Chidera-Odesigo' : 'Side Panel'}
+            {isExtension ? 'Odee' : 'Odee'}
           </span>
           <span
             role={status === 'searching' || status === 'expounding' ? 'status' : undefined}
             aria-live={status === 'searching' || status === 'expounding' ? 'polite' : undefined}
-            className={`font-label inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border-2 border-[#111111] text-[#111111] ${
+            className={`font-label inline-flex items-center gap-1 px-2 py-0.5 rounded-full border-2 border-[#111111] text-[11px] text-[#111111] ${
               status === 'searching' || status === 'expounding' ? 'bg-[#FFE600]' : 'bg-[#FFF6A8]'
             }`}
           >
@@ -2483,81 +2526,193 @@ export function SidePanelApp({
           </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => void extractCurrentPage(false)}
-            title="Extract active page"
-            className="w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
-          >
-            <Globe className="w-3.5 h-3.5 text-[#111111]" />
-          </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".pdf,.epub"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleFileUpload(file);
+            e.target.value = '';
+          }}
+        />
 
-          <button
-            type="button"
-            onClick={() => setShowUrlBar((v) => !v)}
-            title="Paste course URL"
-            className={`w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] cursor-pointer ${
-              showUrlBar ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-            }`}
-          >
-            <Link2 className="w-3.5 h-3.5 text-[#111111]" />
-          </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Source Dropdown */}
+          <div className="relative" data-dropdown-root="true">
+            <button
+              type="button"
+              onClick={() => {
+                setShowSourceMenu((v) => !v);
+                setShowToolsMenu(false);
+                setShowSpeedMenu(false);
+                setShowVoiceMenu(false);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={showSourceMenu}
+              className={`h-8 px-2.5 inline-flex items-center gap-1 rounded-full border-2 border-[#111111] font-label text-[11px] cursor-pointer ${
+                showSourceMenu || showUrlBar ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Source</span>
+              <ChevronDown className="w-3 h-3 shrink-0" />
+            </button>
 
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.epub"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleFileUpload(file);
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={fileLoading}
-            title="Upload PDF or EPUB"
-            className="w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5 text-[#111111]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowPomodoro((v) => !v)}
-            title="Pomodoro focus timer"
-            aria-label="Pomodoro focus timer"
-            aria-expanded={showPomodoro}
-            className={`h-8 inline-flex items-center justify-center gap-1 rounded-full border-2 border-[#111111] cursor-pointer shrink-0 ${
-              pomodoroRunning || pomodoroCompleted ? 'px-2 bg-[#FFE600]' : showPomodoro ? 'w-8 bg-[#FFE600]' : 'w-8 bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-            }`}
-          >
-            <Timer className="w-3.5 h-3.5 text-[#111111] shrink-0" />
-            {(pomodoroRunning || pomodoroCompleted) && (
-              <span className="font-heading text-[11px] font-bold tabular-nums text-[#111111]">
-                {pomodoroCompleted ? 'Done' : formatTimerSeconds(pomodoroSecondsLeft)}
-              </span>
+            {showSourceMenu && (
+              <div
+                role="menu"
+                className="absolute right-0 mt-1.5 w-52 cr-card p-1.5 z-40 space-y-1"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowSourceMenu(false);
+                    void extractCurrentPage(false);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                >
+                  <Globe className="w-4 h-4 shrink-0" />
+                  <span>Extract active page</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowSourceMenu(false);
+                    setShowUrlBar((v) => !v);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4 shrink-0" />
+                  <span>Load course URL</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={fileLoading}
+                  onClick={() => {
+                    setShowSourceMenu(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer disabled:opacity-60"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span>{fileLoading ? 'Reading file...' : 'Upload PDF / EPUB'}</span>
+                </button>
+              </div>
             )}
-          </button>
+          </div>
+
+          {/* Tools Dropdown (Pomodoro, Calendar, Diagnostics) */}
+          <div className="relative" data-dropdown-root="true">
+            <button
+              type="button"
+              onClick={() => {
+                setShowToolsMenu((v) => !v);
+                setShowSourceMenu(false);
+                setShowSpeedMenu(false);
+                setShowVoiceMenu(false);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={showToolsMenu}
+              title="Study tools"
+              className={`h-8 px-2.5 inline-flex items-center gap-1 rounded-full border-2 border-[#111111] font-label text-[11px] cursor-pointer ${
+                pomodoroRunning || pomodoroCompleted || showToolsMenu || showPomodoro
+                  ? 'bg-[#FFE600]'
+                  : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+              }`}
+            >
+              {pomodoroRunning || pomodoroCompleted ? (
+                <>
+                  <Timer className="w-3.5 h-3.5 shrink-0" />
+                  <span className="tabular-nums">
+                    {pomodoroCompleted ? 'Done' : formatTimerSeconds(pomodoroSecondsLeft)}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Wrench className="w-3.5 h-3.5 shrink-0" />
+                  <span>Tools</span>
+                </>
+              )}
+              <ChevronDown className="w-3 h-3 shrink-0" />
+            </button>
+
+            {showToolsMenu && (
+              <div
+                role="menu"
+                className="absolute right-0 mt-1.5 w-52 cr-card p-1.5 z-40 space-y-1"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    setShowPomodoro((v) => !v);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Timer className="w-4 h-4 shrink-0" />
+                    <span>Focus timer</span>
+                  </span>
+                  {(pomodoroRunning || pomodoroCompleted) && (
+                    <span className="font-heading text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-full bg-[#FFE600] border border-[#111111]">
+                      {pomodoroCompleted ? 'Done' : formatTimerSeconds(pomodoroSecondsLeft)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    setActiveView(activeView === 'calendar' ? 'paragraphs' : 'calendar');
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Calendar className="w-4 h-4 shrink-0" />
+                    <span>Study calendar</span>
+                  </span>
+                  {activeView === 'calendar' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    setShowDiagnostics((v) => !v);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <FileText className="w-4 h-4 shrink-0" />
+                    <span>Diagnostics log</span>
+                  </span>
+                  <span className="font-heading text-[11px] tabular-nums">
+                    {debugEntries.length}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
-            onClick={() => setActiveView(activeView === 'calendar' ? 'paragraphs' : 'calendar')}
-            title="Study calendar"
-            className={`w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] cursor-pointer ${
-              activeView === 'calendar' ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5 text-[#111111]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSettings((v) => !v)}
+            onClick={() => {
+              setShowSettings((v) => !v);
+              setShowSourceMenu(false);
+              setShowToolsMenu(false);
+              setShowSpeedMenu(false);
+              setShowVoiceMenu(false);
+            }}
             title="Voice and playback settings"
+            aria-label="Voice and playback settings"
+            aria-expanded={showSettings}
             className={`w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] cursor-pointer ${
               showSettings ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
             }`}
@@ -2567,7 +2722,7 @@ export function SidePanelApp({
         </div>
       </div>
 
-      {/* Always-Visible Voice Source + Voice Name & Inline Error / Notices */}
+      {/* Contextual Notices & Progress Indicator (only shown when active) */}
       {(() => {
         const selectedGeminiVoice = GEMINI_VOICE_IDS.has(settings.voice)
           ? settings.voice
@@ -2578,40 +2733,43 @@ export function SidePanelApp({
             settings.ttsProvider === 'fish' ||
             (settings.ttsProvider === 'auto' && Boolean(serverHealth?.fishAudioConfigured)));
         const voiceBadgeText = usingDeviceVoice
-          ? `Device voice: ${deviceVoiceName}`
+          ? `Device: ${deviceVoiceName}`
           : showFishBadge
             ? activeCloudLabel || 'Fish Audio'
-            : `Gemini voice: ${selectedGeminiVoice}`;
+            : selectedGeminiVoice;
+        const hasNotices =
+          (usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
+          switchingVoice ||
+          Boolean(rateLimitNotice) ||
+          status === 'searching' ||
+          status === 'expounding';
         return (
           <>
-            <div className="mx-4 mt-1.5 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`font-label px-3 py-1 rounded-full border-2 border-[#111111] text-[#111111] ${
-                    usingDeviceVoice ? 'bg-[#FFF6A8]' : 'bg-[#FFE600]'
-                  }`}
-                >
-                  {voiceBadgeText}
-                </span>
+            {hasNotices && (
+              <div className="mx-4 mt-1.5 space-y-1.5">
+                {((usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
+                  switchingVoice ||
+                  rateLimitNotice) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser' && (
+                      <span className="font-body text-xs text-[#111111] px-2.5 py-1 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] break-words">
+                        {geminiTtsError}
+                      </span>
+                    )}
 
-                {usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser' && (
-                  <span className="font-body text-xs text-[#111111] px-2.5 py-1 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] break-words">
-                    {geminiTtsError}
-                  </span>
-                )}
+                    {switchingVoice && (
+                      <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFF6A8] text-[#111111]">
+                        Switching voice
+                      </span>
+                    )}
 
-                {switchingVoice && (
-                  <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFF6A8] text-[#111111]">
-                    Switching voice
-                  </span>
+                    {rateLimitNotice && (
+                      <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFE600] text-[#111111]">
+                        {rateLimitNotice}
+                      </span>
+                    )}
+                  </div>
                 )}
-
-                {rateLimitNotice && (
-                  <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFE600] text-[#111111]">
-                    {rateLimitNotice}
-                  </span>
-                )}
-              </div>
 
               {(status === 'searching' || status === 'expounding') && (
                 <div
@@ -2642,7 +2800,8 @@ export function SidePanelApp({
                   </div>
                 </div>
               )}
-            </div>
+              </div>
+            )}
 
             {showPomodoro && (
               <PomodoroDrawer
@@ -3022,17 +3181,19 @@ export function SidePanelApp({
           lipSyncRef={lipSyncRef}
           sentencePulse={sentencePulse}
           width={260}
+          expoundActive={activeView === 'expound'}
+          quizCompleted={quizCompleted && activeView === 'quiz'}
         />
       </div>
 
-      {/* BOTTOM HALF: White 24px card overlapping the lower mascot body */}
+      {/* BOTTOM HALF: Focused ElevenLabs-style Audio Card overlapping the lower mascot body */}
       <div className="relative z-10 -mt-10 px-4 pb-4 space-y-4">
-        <div className="cr-card p-5 space-y-4">
-          {/* Card Header: Big Bold Paragraph Number & Course Title */}
+        <div className="cr-card p-4 space-y-3.5">
+          {/* Card Header: Course Title & Bold Paragraph Counter */}
           <div className="flex items-end justify-between gap-3">
             <div className="min-w-0">
               <div className="font-label text-[#111111] truncate">
-                {source ? source.title : 'Chidera-Odesigo'}
+                {source ? source.title : 'Odee'}
               </div>
               <div className="flex items-baseline gap-2 mt-0.5">
                 <span className="font-heading text-3xl font-bold tabular-nums leading-none">
@@ -3060,7 +3221,7 @@ export function SidePanelApp({
             )}
           </div>
 
-          {/* 12px High Progress Bar with Black Outline, Yellow Fill, and Triangle Marker */}
+          {/* 12px High Progress Scrubber */}
           <div className="relative pt-3">
             <div
               className="absolute top-0 -translate-x-1/2 transition-all duration-150"
@@ -3079,29 +3240,38 @@ export function SidePanelApp({
             </div>
           </div>
 
-          {/* Current Paragraph Highlighted in Soft Yellow (#FFF6A8) */}
-          <div className="p-3.5 rounded-[16px] bg-[#FFF6A8] border-2 border-[#111111] space-y-1.5">
+          {/* Focused Active Caption (2-line compact preview, full text remains in Paragraphs & course page) */}
+          <div className="px-3.5 py-2.5 rounded-[16px] bg-[#FFF6A8] border-2 border-[#111111]">
             {currentParagraph ? (
-              <>
-                <p className="font-body text-[#111111] line-clamp-4">
+              currentSentenceText && status === 'reading' ? (
+                <p className="font-body text-sm font-semibold text-[#111111] line-clamp-3">
+                  “{currentSentenceText}”
+                </p>
+              ) : (
+                <p className="font-body text-sm text-[#111111] line-clamp-2">
                   {currentParagraph.rawText}
                 </p>
-                {currentSentenceText && status === 'reading' && (
-                  <p className="font-body text-sm font-semibold text-[#111111] pt-1.5 border-t border-[#111111]/20">
-                    “{currentSentenceText}”
-                  </p>
-                )}
-              </>
+              )
             ) : (
-              <p className="font-body text-[#111111]">
-                {extractError || 'Tap the globe icon to extract the current page or upload a PDF/EPUB.'}
+              <p className="font-body text-sm text-[#111111]">
+                {extractError || 'Use + Source above to load a page, URL, or PDF/EPUB.'}
               </p>
             )}
           </div>
 
-          {/* Controls: Play/Pause, Stop, Back, Next, Expound, Mic */}
-          <div className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-2">
+          {/* Primary Transport & Voice Controls */}
+          <div className="space-y-2">
+            <div className="grid grid-cols-[auto_1fr_auto] gap-2">
+              <button
+                type="button"
+                onClick={() => void startReadingFrom(Math.max(1, currentParaIndex - 1), 0)}
+                title="Previous paragraph"
+                aria-label="Previous paragraph"
+                className="cr-btn-secondary !px-3.5"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+
               <button
                 type="button"
                 onClick={handlePlayOrPause}
@@ -3122,57 +3292,49 @@ export function SidePanelApp({
 
               <button
                 type="button"
-                onClick={handleHardStop}
-                className="cr-btn-secondary w-full"
-              >
-                <Square className="w-4 h-4" />
-                Stop
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => void startReadingFrom(Math.max(1, currentParaIndex - 1), 0)}
-                className="cr-btn-secondary !px-2 w-full"
-              >
-                <SkipBack className="w-4 h-4" />
-                Back
-              </button>
-
-              <button
-                type="button"
                 onClick={() =>
                   void startReadingFrom(
                     Math.min(totalParagraphs || 1, currentParaIndex + 1),
                     0
                   )
                 }
-                className="cr-btn-secondary !px-2 w-full"
+                title="Next paragraph"
+                aria-label="Next paragraph"
+                className="cr-btn-secondary !px-3.5"
               >
-                Next
                 <SkipForward className="w-4 h-4" />
               </button>
+            </div>
 
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => void triggerExpound()}
                 disabled={loadingExpoundAnswer}
                 className="cr-btn-secondary !px-2 w-full disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                <Sparkles className="w-4 h-4" />
-                {loadingExpoundAnswer ? 'Expounding...' : 'Expound'}
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>{loadingExpoundAnswer ? 'Thinking...' : 'Expound'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void toggleMic()}
+                className={micListening ? 'cr-btn-primary !px-2 w-full' : 'cr-btn-secondary !px-2 w-full'}
+              >
+                {micListening ? <Mic className="w-3.5 h-3.5 shrink-0" /> : <MicOff className="w-3.5 h-3.5 shrink-0" />}
+                <span>{micListening ? 'Mic on' : 'Mic off'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleHardStop}
+                className="cr-btn-secondary !px-2 w-full"
+              >
+                <Square className="w-3.5 h-3.5 shrink-0" />
+                <span>Stop</span>
               </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => void toggleMic()}
-              className={micListening ? 'cr-btn-primary w-full' : 'cr-btn-secondary w-full'}
-            >
-              {micListening ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-              {micListening ? 'Mic on' : 'Mic off'}
-            </button>
 
             {micPermissionDenied && (
               <div
@@ -3235,110 +3397,230 @@ export function SidePanelApp({
             )}
           </div>
 
-          {/* Voice Pickers & Sample Preview */}
-          <div className="pt-3 border-t border-[#F2F2EE] space-y-2">
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="Select Gemini voice"
-                value={GEMINI_VOICE_IDS.has(settings.voice) ? settings.voice : 'Kore'}
-                onChange={(e) => handleVoiceChange(e.target.value)}
-                className="flex-1 min-w-0 min-h-[48px] px-4 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111]"
-              >
-                {GEMINI_VOICES.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    Gemini · {v.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => void handlePreviewVoice()}
-                disabled={previewingVoice}
-                className="cr-btn-secondary shrink-0"
-              >
-                {previewingVoice ? 'Speaking...' : 'Preview'}
-              </button>
-            </div>
+          {/* ElevenLabs-Inspired Quick Speed & Voice Dropdown Strip */}
+          {(() => {
+            const selectedGemini = GEMINI_VOICE_IDS.has(settings.voice) ? settings.voice : 'Kore';
+            const showFish =
+              !usingDeviceVoice &&
+              (activeCloudSource === 'fish' ||
+                settings.ttsProvider === 'fish' ||
+                (settings.ttsProvider === 'auto' && Boolean(serverHealth?.fishAudioConfigured)));
+            const voiceButtonLabel = usingDeviceVoice
+              ? deviceVoiceName
+              : showFish
+                ? activeCloudLabel || 'Fish Audio'
+                : selectedGemini;
 
-            {(usingDeviceVoice || settings.ttsProvider === 'browser') &&
-              rankedBrowserVoices.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <select
-                    aria-label="Select free device voice"
-                    value={settings.deviceVoice || 'auto'}
-                    onChange={(e) => handleDeviceVoiceChange(e.target.value)}
-                    className="flex-1 min-w-0 min-h-[48px] px-4 bg-[#FFF6A8] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111]"
-                  >
-                    <option value="auto">
-                      Free Voice · Auto ({rankedBrowserVoices[0]?.voice.name || 'System default'})
-                    </option>
-                    {rankedBrowserVoices.map((rv, idx) => (
-                      <option
-                        key={`${rv.voice.voiceURI}::${rv.voice.name}::${rv.voice.lang}::${idx}`}
-                        value={rv.voice.name}
+            return (
+              <div className="pt-2.5 border-t border-[#F2F2EE] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {/* Speed Dropdown */}
+                  <div className="relative" data-dropdown-root="true">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSpeedMenu((v) => !v);
+                        setShowVoiceMenu(false);
+                        setShowSourceMenu(false);
+                        setShowToolsMenu(false);
+                      }}
+                      aria-haspopup="menu"
+                      aria-expanded={showSpeedMenu}
+                      title="Reading speed"
+                      className={`h-9 px-3 inline-flex items-center gap-1.5 rounded-full border-2 border-[#111111] font-label text-xs tabular-nums cursor-pointer ${
+                        showSpeedMenu ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+                      }`}
+                    >
+                      <Gauge className="w-3.5 h-3.5 shrink-0" />
+                      <span>{settings.speed.toFixed(2)}x</span>
+                      <ChevronDown className="w-3 h-3 shrink-0" />
+                    </button>
+
+                    {showSpeedMenu && (
+                      <div
+                        role="menu"
+                        className="absolute left-0 top-full mt-1.5 w-40 cr-card p-1.5 z-40 space-y-0.5"
                       >
-                        {rv.voice.name} ({rv.tierLabel} · {rv.voice.lang})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => void handlePreviewVoice('device')}
-                    disabled={previewingVoice}
-                    className="cr-btn-secondary shrink-0"
-                  >
-                    {previewingVoice ? 'Speaking...' : 'Test'}
-                  </button>
+                        {[0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15].map((speedOption) => {
+                          const isSelected = Math.abs(settings.speed - speedOption) < 0.01;
+                          return (
+                            <button
+                              key={speedOption}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              onClick={() => {
+                                setShowSpeedMenu(false);
+                                updateSettings({ speed: speedOption });
+                                setLastCommandLabel(`Speed: ${speedOption.toFixed(2)}x`);
+                                if (isReadingRef.current && sourceRef.current) {
+                                  void startReadingFrom(
+                                    currentParaRef.current,
+                                    currentSentenceRef.current
+                                  );
+                                }
+                              }}
+                              className={`w-full flex items-center justify-between px-3 py-1.5 rounded-[12px] text-xs font-body font-semibold cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#FFE600] text-[#111111]'
+                                  : 'hover:bg-[#FFF6A8] text-[#111111]'
+                              }`}
+                            >
+                              <span className="tabular-nums">
+                                {speedOption.toFixed(2)}x{speedOption === 1 ? ' · Normal' : ''}
+                              </span>
+                              {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Voice Dropdown */}
+                  <div className="relative min-w-0" data-dropdown-root="true">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowVoiceMenu((v) => !v);
+                        setShowSpeedMenu(false);
+                        setShowSourceMenu(false);
+                        setShowToolsMenu(false);
+                      }}
+                      aria-haspopup="menu"
+                      aria-expanded={showVoiceMenu}
+                      title="Choose or preview voice"
+                      className={`h-9 max-w-[175px] px-3 inline-flex items-center gap-1.5 rounded-full border-2 border-[#111111] font-label text-xs cursor-pointer ${
+                        showVoiceMenu ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+                      }`}
+                    >
+                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{voiceButtonLabel}</span>
+                      <ChevronDown className="w-3 h-3 shrink-0" />
+                    </button>
+
+                    {showVoiceMenu && (
+                      <div
+                        role="menu"
+                        className="absolute left-0 top-full mt-1.5 w-60 cr-card p-2.5 z-40 space-y-2"
+                      >
+                        <div className="space-y-1">
+                          <span className="font-label text-[11px] block px-1 text-[#111111]">
+                            Narrator Voice
+                          </span>
+                          <div className="space-y-0.5">
+                            {GEMINI_VOICES.map((v) => {
+                              const isSelected = selectedGemini === v.id;
+                              return (
+                                <button
+                                  key={v.id}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={isSelected}
+                                  onClick={() => {
+                                    handleVoiceChange(v.id);
+                                    setShowVoiceMenu(false);
+                                  }}
+                                  className={`w-full flex items-center justify-between px-3 py-1.5 rounded-[12px] text-xs font-body font-semibold cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-[#FFE600] text-[#111111]'
+                                      : 'hover:bg-[#FFF6A8] text-[#111111]'
+                                  }`}
+                                >
+                                  <span>{v.label}</span>
+                                  {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {(usingDeviceVoice || settings.ttsProvider === 'browser') &&
+                          rankedBrowserVoices.length > 0 && (
+                            <div className="pt-2 border-t border-[#F2F2EE] space-y-1">
+                              <span className="font-label text-[11px] block px-1 text-[#111111]">
+                                Device Voice
+                              </span>
+                              <select
+                                aria-label="Select free device voice"
+                                value={settings.deviceVoice || 'auto'}
+                                onChange={(e) => handleDeviceVoiceChange(e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-[#FFF6A8] border-2 border-[#111111] rounded-full font-body text-xs text-[#111111]"
+                              >
+                                <option value="auto">
+                                  Auto ({rankedBrowserVoices[0]?.voice.name || 'Default'})
+                                </option>
+                                {rankedBrowserVoices.map((rv, idx) => (
+                                  <option
+                                    key={`${rv.voice.voiceURI}::${rv.voice.name}::${rv.voice.lang}::${idx}`}
+                                    value={rv.voice.name}
+                                  >
+                                    {rv.voice.name} ({rv.tierLabel})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                        <div className="pt-2 border-t border-[#F2F2EE] flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handlePreviewVoice()}
+                            disabled={previewingVoice}
+                            className="cr-btn-primary !min-h-[36px] !px-3 w-full text-xs disabled:opacity-60"
+                          >
+                            {previewingVoice ? 'Speaking...' : 'Preview voice'}
+                          </button>
+                        </div>
+
+                        {previewSourceNotice && (
+                          <p className="font-body text-[11px] text-[#111111] bg-[#FFF6A8] px-2.5 py-1.5 rounded-[10px] border border-[#111111] break-words">
+                            {previewSourceNotice}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              )}
 
-            {usingDeviceVoice && isLowQualityVoiceName(deviceVoiceName) && (
-              <p className="font-body text-xs text-[#111111] bg-[#FFF6A8] px-3 py-2 rounded-[16px] border-2 border-[#111111] leading-snug">
-                Your system only has a basic voice ({deviceVoiceName}). For free natural voices, open Chidera-Odesigo in Microsoft Edge (free Microsoft Natural voices) or Google Chrome (Google US/UK English).
-              </p>
-            )}
+                <button
+                  type="button"
+                  onClick={handleRepeat}
+                  title="Repeat sentence"
+                  aria-label="Repeat sentence"
+                  className="w-9 h-9 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })()}
 
-            {previewSourceNotice && (
-              <p className="font-body text-xs text-[#111111] bg-[#FFF6A8] px-3 py-1.5 rounded-[12px] border-2 border-[#111111] break-words">
-                {previewSourceNotice}
-              </p>
-            )}
-          </div>
-
-          {/* Optional Voice / Smart-start feedback & quick repeat */}
+          {/* Optional Voice Feedback */}
           {(interimTranscript || lastCommandLabel) && (
             <div className="pt-2 border-t border-[#F2F2EE] flex items-center justify-between gap-2 text-xs">
-              <span className="font-body text-sm text-[#111111] truncate">
+              <span className="font-body text-xs text-[#111111] truncate">
                 {interimTranscript ? `Hearing: "${interimTranscript}"` : lastCommandLabel}
               </span>
-              <button
-                type="button"
-                onClick={handleRepeat}
-                title="Repeat sentence"
-                className="p-1.5 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
             </div>
           )}
         </div>
 
-        {/* Below-Card Navigation Chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {/* Clean 4-Tab Content Switcher */}
+        <div className="grid grid-cols-4 gap-1.5">
           {(
             [
-              { id: 'paragraphs', label: 'Paragraphs' },
+              { id: 'paragraphs', label: 'Read' },
               { id: 'expound', label: 'Expound' },
               { id: 'quiz', label: 'Quiz' },
               { id: 'notes', label: `Notes (${notes.length})` },
-              { id: 'calendar', label: 'Calendar' },
             ] as const
           ).map((tab) => (
             <button
               key={tab.id}
               type="button"
               onClick={() => setActiveView(tab.id)}
-              className={`px-3.5 py-2 rounded-full border-2 border-[#111111] font-label whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2 py-2 rounded-full border-2 border-[#111111] font-label text-[11px] text-center whitespace-nowrap truncate cursor-pointer ${
                 activeView === tab.id ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
               }`}
             >
@@ -3430,78 +3712,52 @@ export function SidePanelApp({
                 </ul>
               </div>
             )}
-            {/* Load Course by URL or PDF/EPUB (Phone & Desktop Web) */}
-            <div className="cr-card-soft p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-label text-[#111111]">Load Course (URL or PDF/EPUB)</span>
+            {/* Compact Paragraphs Header + On-Demand Section Search */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <span className="font-label text-[#111111]">
+                  Paragraphs ({totalParagraphs})
+                </span>
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={fileLoading}
-                  className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFE600] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                  onClick={() => setShowSectionSearch((v) => !v)}
+                  aria-expanded={showSectionSearch}
+                  className={`font-label text-[11px] px-2.5 py-1 rounded-full border-2 border-[#111111] inline-flex items-center gap-1 cursor-pointer ${
+                    showSectionSearch ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+                  }`}
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  {fileLoading ? 'Reading...' : 'Upload PDF/EPUB'}
+                  <Search className="w-3 h-3 shrink-0" />
+                  <span>Jump to topic</span>
                 </button>
               </div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleLoadCourseUrl(courseUrlInput);
-                }}
-                className="flex items-center gap-2"
-              >
-                <input
-                  type="text"
-                  inputMode="url"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  aria-label="Paste course URL"
-                  value={courseUrlInput}
-                  onChange={(e) => setCourseUrlInput(e.target.value)}
-                  placeholder="Paste course URL (https://...)"
-                  className="flex-1 min-w-0 min-h-[44px] px-4 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111] focus:outline-none focus:bg-[#FFF6A8]"
-                />
-                <button
-                  type="submit"
-                  disabled={urlLoading}
-                  className="cr-btn-primary !min-h-[44px] !px-4 shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+
+              {showSectionSearch && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSmartPlay(startQuery);
+                  }}
+                  className="flex items-center gap-2"
                 >
-                  {urlLoading ? 'Loading...' : 'Load'}
-                </button>
-              </form>
-              {urlError && (
-                <p className="font-body text-xs text-[#111111] bg-[#FFFFFF] px-3 py-2 rounded-[12px] border-2 border-[#111111]">
-                  {urlError}
-                </p>
+                  <input
+                    type="text"
+                    value={startQuery}
+                    onChange={(e) => setStartQuery(e.target.value)}
+                    placeholder="Start from section about..."
+                    className="flex-1 min-w-0 min-h-[44px] px-4 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111] focus:outline-none focus:bg-[#FFF6A8]"
+                  />
+                  <button type="submit" className="cr-btn-secondary !min-h-[44px] !px-4">
+                    Go
+                  </button>
+                </form>
               )}
             </div>
-
-            {/* Start from section input */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleSmartPlay(startQuery);
-              }}
-              className="flex items-center gap-2"
-            >
-              <input
-                type="text"
-                value={startQuery}
-                onChange={(e) => setStartQuery(e.target.value)}
-                placeholder="Start from section about..."
-                className="flex-1 min-w-0 min-h-[48px] px-4 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-[#111111] focus:outline-none focus:bg-[#FFF6A8]"
-              />
-              <button type="submit" className="cr-btn-secondary">
-                Go
-              </button>
-            </form>
 
             {!source || source.paragraphs.length === 0 ? (
               <div className="cr-card p-5 text-center space-y-2">
                 <FileText className="w-6 h-6 mx-auto text-[#111111]" />
                 <p className="font-body text-[#111111]">
-                  Paste a public course URL or upload a PDF/EPUB to start.
+                  Use the + Source dropdown at the top to load a page, URL, or PDF/EPUB.
                 </p>
               </div>
             ) : (
@@ -3634,32 +3890,56 @@ export function SidePanelApp({
           />
         )}
 
-        {activeView === 'calendar' && <StudyCalendar studyLog={studyLog} />}
-
-        {/* Collapsible Live Debug Panel at the Bottom of the Screen */}
-        <details className="cr-card p-4">
-          <summary className="font-label cursor-pointer select-none flex items-center justify-between text-[#111111]">
-            <span>Debug ({debugEntries.length})</span>
-            <span className="text-xs underline">Toggle log</span>
-          </summary>
-
-          <div className="mt-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#F2F2EE]">
-              <span className="font-body text-xs text-[#111111]">
-                Mic status, heard phrases, command matching, and Gemini calls
-              </span>
+        {activeView === 'calendar' && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between px-1">
               <button
                 type="button"
-                onClick={clearDebugLog}
-                className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
+                onClick={() => setActiveView('paragraphs')}
+                className="font-label text-xs inline-flex items-center gap-1 px-2.5 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
               >
-                Clear
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to reading</span>
               </button>
+            </div>
+            <StudyCalendar studyLog={studyLog} />
+          </div>
+        )}
+
+        {/* Diagnostics Log Drawer (hidden unless opened from Tools dropdown) */}
+        {showDiagnostics && (
+          <div className="cr-card p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#F2F2EE]">
+              <div>
+                <span className="font-label block text-[#111111]">
+                  Diagnostics ({debugEntries.length})
+                </span>
+                <span className="font-body text-xs text-[#111111]">
+                  Mic status, heard phrases, and Gemini calls
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={clearDebugLog}
+                  className="font-label px-2.5 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnostics(false)}
+                  aria-label="Close diagnostics"
+                  className="w-7 h-7 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
             {debugEntries.length === 0 ? (
               <p className="font-body text-xs text-[#111111]">
-                No debug events recorded yet.
+                No diagnostic events recorded yet.
               </p>
             ) : (
               <ul className="max-h-[260px] overflow-y-auto space-y-1.5 pr-1">
@@ -3688,7 +3968,7 @@ export function SidePanelApp({
               </ul>
             )}
           </div>
-        </details>
+        )}
       </div>
     </div>
   );

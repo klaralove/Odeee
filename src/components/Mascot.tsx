@@ -6,19 +6,72 @@ interface MascotProps {
   lipSyncRef: MutableRefObject<LipSyncFrame>;
   sentencePulse: number;
   width?: number;
+  expoundActive?: boolean;
+  quizCompleted?: boolean;
+}
+
+export type MascotExpression =
+  | 'idle'
+  | 'listening'
+  | 'reading'
+  | 'thinking'
+  | 'answering'
+  | 'paused'
+  | 'happy';
+
+function resolveMascotExpression(
+  status: ReaderStatus,
+  expoundActive: boolean,
+  quizCompleted: boolean
+): MascotExpression {
+  if (status === 'reading') return 'reading';
+  if (status === 'searching' || status === 'expounding') return 'thinking';
+  if (status === 'finished' || quizCompleted) return 'happy';
+  if (status === 'answering') return 'answering';
+  if (expoundActive && (status === 'idle' || status === 'listening' || status === 'paused')) {
+    return 'thinking';
+  }
+  if (status === 'listening') return 'listening';
+  if (status === 'paused') return 'paused';
+  return 'idle';
 }
 
 /**
- * Compute SVG mouth path & optional inner tongue path from openness [0..1] and spread [-1..1].
+ * Compute SVG mouth path & optional inner tongue path from openness [0..1], spread [-1..1], and expression.
  * Center of mouth is (130, 126).
  */
-function computeMouthPaths(openness: number, spread: number): {
+function computeMouthPaths(
+  openness: number,
+  spread: number,
+  expression: MascotExpression = 'idle'
+): {
   mouthD: string;
   closed: boolean;
   tongueD: string | null;
 } {
   const o = Math.max(0, Math.min(1, openness));
   if (o < 0.08) {
+    if (expression === 'thinking') {
+      return {
+        mouthD: 'M 118 128 Q 126 123 134 127 Q 140 129 144 124',
+        closed: true,
+        tongueD: null,
+      };
+    }
+    if (expression === 'happy') {
+      return {
+        mouthD: 'M 112 120 Q 130 143 148 120 Q 130 124 112 120 Z',
+        closed: false,
+        tongueD: 'M 122 130 Q 130 125 138 130 Q 130 135 122 130 Z',
+      };
+    }
+    if (expression === 'paused') {
+      return {
+        mouthD: 'M 117 126 Q 130 128 143 126',
+        closed: true,
+        tongueD: null,
+      };
+    }
     return {
       mouthD: 'M 114 124 Q 130 135 146 124',
       closed: true,
@@ -68,7 +121,14 @@ function computeMouthPaths(openness: number, spread: number): {
   return { mouthD, closed: false, tongueD };
 }
 
-export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: MascotProps) {
+export function Mascot({
+  status,
+  lipSyncRef,
+  sentencePulse,
+  width = 260,
+  expoundActive = false,
+  quizCompleted = false,
+}: MascotProps) {
   const bodyGroupRef = useRef<SVGGElement | null>(null);
   const mouthPathRef = useRef<SVGPathElement | null>(null);
   const tonguePathRef = useRef<SVGPathElement | null>(null);
@@ -81,6 +141,8 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
   const bobStartRef = useRef(0);
   const nextBlinkAtRef = useRef(performance.now() + 3400);
   const blinkEndAtRef = useRef(0);
+
+  const expression = resolveMascotExpression(status, expoundActive, quizCompleted);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -108,7 +170,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
       // Respect prefers-reduced-motion: still face + simple open/close mouth
       if (reducedMotion) {
         const simpleOpen = frame.openness > 0.25 ? 0.55 : 0;
-        const { mouthD, closed, tongueD } = computeMouthPaths(simpleOpen, 0);
+        const { mouthD, closed, tongueD } = computeMouthPaths(simpleOpen, 0, expression);
         if (mouthPathRef.current) {
           mouthPathRef.current.setAttribute('d', mouthD);
           mouthPathRef.current.setAttribute('fill', closed ? 'none' : '#111111');
@@ -124,9 +186,13 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
         return;
       }
 
-      // 1. Update mouth path from RMS openness + low/high frequency spread
+      // 1. Update mouth path from RMS openness + low/high frequency spread + expression
       const effectiveOpenness = status === 'paused' ? 0 : frame.openness;
-      const { mouthD, closed, tongueD } = computeMouthPaths(effectiveOpenness, frame.spread);
+      const { mouthD, closed, tongueD } = computeMouthPaths(
+        effectiveOpenness,
+        frame.spread,
+        expression
+      );
       if (mouthPathRef.current) {
         mouthPathRef.current.setAttribute('d', mouthD);
         mouthPathRef.current.setAttribute('fill', closed ? 'none' : '#111111');
@@ -155,7 +221,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
         if (rightEyeGroupRef.current) rightEyeGroupRef.current.style.transform = 'scaleY(1)';
       }
 
-      // 3. Body squash & stretch + idle breathing + sentence bob + listening head tilt
+      // 3. Body squash & stretch + idle breathing + sentence bob + listening/thinking head tilt
       if (bodyGroupRef.current) {
         let scaleX = 1;
         let scaleY = 1;
@@ -176,6 +242,8 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
 
         if (status === 'listening') {
           rotateDeg = 6;
+        } else if (expression === 'thinking') {
+          rotateDeg = -4;
         }
 
         if (activeSpeaking && bobStartRef.current > 0) {
@@ -200,7 +268,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
 
     rafId = requestAnimationFrame(animate);
     return () => cancelAnimationFrame(rafId);
-  }, [isHovered, lipSyncRef, reducedMotion, status]);
+  }, [expression, isHovered, lipSyncRef, reducedMotion, status]);
 
   const isReadingOrAnswering = status === 'reading' || status === 'answering';
   const breathingClass =
@@ -210,18 +278,22 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
         : 'cr-mascot-breathing-b'
       : '';
 
+  const showSparkles = expression === 'answering' || expression === 'happy';
+  const isActivelySearching = status === 'searching' || status === 'expounding';
+
   return (
     <div
       className={`cr-mascot-container relative flex flex-col items-center justify-end select-none ${breathingClass}`}
       style={{ width: `${width}px` }}
       data-sentence-pulse={sentencePulse}
-      aria-label={`Mascot status: ${status}`}
+      data-expression={expression}
+      aria-label={`Mascot status: ${status}, expression: ${expression}`}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      {status === 'finished' && (
+      {expression === 'happy' && (
         <div className="mb-1 px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFE600] text-[#111111] font-heading text-base font-bold">
-          Section done!
+          {status === 'finished' ? 'Section done!' : 'Quiz done!'}
         </div>
       )}
 
@@ -236,7 +308,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
           style={{ transformOrigin: '130px 180px' }}
         >
           {/* Searching / Expounding state: rotating curly black squiggle above head */}
-          {(status === 'searching' || status === 'expounding') && (
+          {isActivelySearching && (
             <g ref={squiggleRef} style={{ transformOrigin: '130px 22px' }}>
               <path
                 d="M 116 26 C 116 14, 126 14, 126 24 C 126 32, 134 32, 134 22 C 134 12, 144 12, 144 24"
@@ -248,8 +320,17 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
             </g>
           )}
 
-          {/* Answering / Finished states: crisp yellow sparkle shapes */}
-          {(status === 'answering' || status === 'finished') && (
+          {/* Expound resting state: subtle thought dots above right brow */}
+          {expression === 'thinking' && !isActivelySearching && (
+            <g>
+              <circle cx="196" cy="52" r="3" fill="var(--cr-black)" />
+              <circle cx="207" cy="40" r="4.5" fill="var(--cr-black)" />
+              <circle cx="221" cy="27" r="6" fill="var(--cr-black)" />
+            </g>
+          )}
+
+          {/* Answering / Happy states: crisp yellow sparkle shapes */}
+          {showSparkles && (
             <g>
               <path
                 d="M 38 72 L 42 82 L 52 86 L 42 90 L 38 100 L 34 90 L 24 86 L 34 82 Z"
@@ -261,7 +342,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
                 fill="#FFE600"
                 stroke="none"
               />
-              {status === 'finished' && (
+              {expression === 'happy' && (
                 <path
                   d="M 130 10 L 134 20 L 144 24 L 134 28 L 130 38 L 126 28 L 116 24 L 126 20 Z"
                   fill="#FFE600"
@@ -272,7 +353,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
           )}
 
           {/* Listening state: small black dot + ear wave icon beside head */}
-          {status === 'listening' && (
+          {status === 'listening' && expression !== 'happy' && (
             <g transform="translate(208, 72)">
               <circle cx="6" cy="18" r="4" fill="var(--cr-black)" />
               <path
@@ -310,8 +391,54 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
             stroke="none"
           />
 
-          {/* Eyes (separate elements for independent blinking & state shapes; open on hover) */}
-          {status === 'idle' && !isHovered ? (
+          {/* Soft rosy cheeks when happy */}
+          {expression === 'happy' && (
+            <g>
+              <ellipse cx="86" cy="115" rx="8" ry="4.5" fill="#FF9E6D" opacity="0.55" />
+              <ellipse cx="174" cy="115" rx="8" ry="4.5" fill="#FF9E6D" opacity="0.55" />
+            </g>
+          )}
+
+          {/* Expressive eyebrows for thinking & answering */}
+          {expression === 'thinking' && (
+            <g>
+              <path
+                d="M 95 79 Q 106 72 117 78"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.8"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 143 81 Q 154 78 165 74"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.8"
+                strokeLinecap="round"
+              />
+            </g>
+          )}
+          {expression === 'answering' && (
+            <g>
+              <path
+                d="M 97 80 Q 106 75 115 80"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 145 80 Q 154 75 163 80"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+              />
+            </g>
+          )}
+
+          {/* Eyes (separate elements for independent expressions & blinking; open on hover when idle) */}
+          {expression === 'idle' && !isHovered ? (
             <g>
               {/* Closed relaxed curve eyes */}
               <path
@@ -329,7 +456,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
                 strokeLinecap="round"
               />
             </g>
-          ) : status === 'finished' ? (
+          ) : expression === 'happy' && status === 'finished' ? (
             <g>
               {/* Heart eyes for Section finished */}
               <path
@@ -341,7 +468,25 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
                 fill="#111111"
               />
             </g>
-          ) : status === 'searching' || status === 'expounding' ? (
+          ) : expression === 'happy' ? (
+            <g>
+              {/* Joyful upturned crescent eyes when quiz is completed */}
+              <path
+                d="M 95 101 Q 106 87 117 101"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 143 101 Q 154 87 165 101"
+                fill="none"
+                stroke="#111111"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+              />
+            </g>
+          ) : expression === 'thinking' ? (
             <g>
               {/* Oval eyes looking up and to the right */}
               <ellipse cx="106" cy="96" rx="8" ry="11" fill="#FFFFFF" stroke="#111111" strokeWidth="2.2" />
@@ -352,7 +497,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
           ) : (
             <g
               className={
-                status === 'idle' && isHovered && !reducedMotion
+                expression === 'idle' && isHovered && !reducedMotion
                   ? 'cr-mascot-eyes-open'
                   : undefined
               }
@@ -362,8 +507,8 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
                 <ellipse
                   cx="106"
                   cy="97"
-                  rx={status === 'listening' ? 8.5 : isHovered ? 8 : 7}
-                  ry={status === 'listening' ? 12 : isHovered ? 11 : 10}
+                  rx={expression === 'listening' ? 8.5 : isHovered ? 8 : 7}
+                  ry={expression === 'listening' ? 12 : isHovered ? 11 : 10}
                   fill="#111111"
                 />
                 <circle
@@ -377,8 +522,8 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
                 <ellipse
                   cx="154"
                   cy="97"
-                  rx={status === 'listening' ? 8.5 : isHovered ? 8 : 7}
-                  ry={status === 'listening' ? 12 : isHovered ? 11 : 10}
+                  rx={expression === 'listening' ? 8.5 : isHovered ? 8 : 7}
+                  ry={expression === 'listening' ? 12 : isHovered ? 11 : 10}
                   fill="#111111"
                 />
                 <circle
@@ -409,7 +554,7 @@ export function Mascot({ status, lipSyncRef, sentencePulse, width = 260 }: Masco
           />
 
           {/* Paused state: one hand raised in a stop gesture */}
-          {status === 'paused' && (
+          {status === 'paused' && expression !== 'happy' && (
             <g transform="translate(182, 108)">
               <path
                 d="M 8 36 L 8 14 C 8 10 13 10 13 14 L 13 24 L 14 7 C 14 3 19 3 19 7 L 19 23 L 21 5 C 21 1 26 1 26 5 L 26 23 L 28 9 C 28 5 33 5 33 9 L 33 27 L 36 22 C 39 19 43 22 40 26 L 32 42 C 29 48 12 48 8 36 Z"
