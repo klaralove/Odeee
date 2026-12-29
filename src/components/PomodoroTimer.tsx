@@ -82,13 +82,13 @@ export function PomodoroDrawer({
   );
 
   return (
-    <div className="mx-4 mt-2 p-3.5 cr-card-soft space-y-3 text-sm">
-      <div className="flex items-center justify-between gap-2 border-b border-[#111111]/15 pb-2">
-        <span className="font-heading font-bold inline-flex items-center gap-1.5 text-[#111111]">
-          <Timer className="w-4 h-4 shrink-0" />
+    <div className="mx-4 mt-2 p-4 cr-card space-y-3.5 text-sm">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--cr-hairline)] pb-2.5">
+        <span className="font-heading font-semibold inline-flex items-center gap-1.5 text-[var(--cr-ink)]">
+          <Timer className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
           Focus Timer
         </span>
-        <span className="font-heading text-lg font-bold tabular-nums text-[#111111]">
+        <span className="font-heading text-lg font-semibold tabular-nums text-[var(--cr-ink)]">
           {formatTimerSeconds(secondsLeft)}
         </span>
       </div>
@@ -96,41 +96,41 @@ export function PomodoroDrawer({
       {completed && (
         <div
           role="alert"
-          className="p-2.5 rounded-[14px] border-2 border-[#111111] bg-[#FFE600] flex items-center justify-between gap-2"
+          className="p-2.5 rounded-xl bg-[var(--cr-highlight-soft)] border border-[var(--cr-hairline)] flex items-center justify-between gap-2"
         >
-          <span className="font-label text-xs text-[#111111] inline-flex items-center gap-1.5">
+          <span className="font-label text-xs text-[var(--cr-ink)] inline-flex items-center gap-1.5">
             <Bell className="w-3.5 h-3.5 shrink-0" />
-            Time is up! Session complete.
+            Time is up. Session complete.
           </span>
           <button
             type="button"
             onClick={onDismissComplete}
-            className="font-label text-[11px] px-2.5 py-0.5 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
+            className="font-label text-[11px] px-2.5 py-0.5 rounded-full bg-[var(--cr-surface)] border border-[var(--cr-hairline)] hover:bg-[var(--cr-wash)] cursor-pointer shrink-0 transition-colors"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      <div className="w-full h-2 rounded-full border-2 border-[#111111] bg-[#FFFFFF] overflow-hidden">
+      <div className="w-full h-1.5 rounded-full bg-[var(--cr-wash)] overflow-hidden">
         <div
-          className="h-full bg-[#FFE600] transition-all duration-300"
+          className="h-full bg-[var(--cr-ink)] rounded-full transition-all duration-300"
           style={{ width: `${pct}%` }}
         />
       </div>
 
       <div className="space-y-1.5">
-        <span className="font-label block text-[#111111]">Duration (minutes)</span>
+        <span className="font-label text-xs block text-[var(--cr-muted)]">Duration (minutes)</span>
         <div className="flex flex-wrap items-center gap-1.5">
           {PRESET_MINUTES.map((mins) => (
             <button
               key={mins}
               type="button"
               onClick={() => onSelectDuration(mins)}
-              className={`font-label text-[11px] px-2.5 py-1 rounded-full border-2 border-[#111111] cursor-pointer ${
+              className={`font-label text-[11px] px-3 py-1 rounded-full border cursor-pointer transition-colors ${
                 durationMinutes === mins
-                  ? 'bg-[#FFE600] text-[#111111]'
-                  : 'bg-[#FFFFFF] text-[#111111] hover:bg-[#FFF6A8]'
+                  ? 'bg-[var(--cr-ink)] text-[var(--cr-surface)] border-[var(--cr-ink)]'
+                  : 'bg-[var(--cr-surface)] text-[var(--cr-ink-secondary)] border-[var(--cr-hairline)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
               }`}
             >
               {mins === 5 ? '5m Break' : `${mins}m`}
@@ -148,7 +148,7 @@ export function PomodoroDrawer({
                 onSelectDuration(Math.min(180, parsed));
               }
             }}
-            className="w-16 px-2.5 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] text-xs font-body text-[#111111] tabular-nums text-center"
+            className="w-16 px-2.5 py-1 rounded-full border border-[var(--cr-hairline)] bg-[var(--cr-surface)] text-xs font-body text-[var(--cr-ink)] tabular-nums text-center focus:outline-none focus:border-[var(--cr-hairline-strong)]"
           />
         </div>
       </div>
@@ -157,7 +157,7 @@ export function PomodoroDrawer({
         <button
           type="button"
           onClick={onToggleRun}
-          className="cr-btn-primary flex-1 !min-h-[42px]"
+          className="cr-btn-primary flex-1 !min-h-[40px] text-xs"
         >
           {running ? (
             <>
@@ -176,9 +176,9 @@ export function PomodoroDrawer({
           type="button"
           onClick={onReset}
           title="Reset timer"
-          className="cr-btn-secondary !min-h-[42px] !px-3.5"
+          className="cr-btn-secondary !min-h-[40px] !px-3.5 text-xs"
         >
-          <RotateCcw className="w-4 h-4" />
+          <RotateCcw className="w-3.5 h-3.5" />
           Reset
         </button>
 
@@ -186,9 +186,9 @@ export function PomodoroDrawer({
           type="button"
           onClick={onTestChime}
           title="Test audible notification"
-          className="cr-btn-secondary !min-h-[42px] !px-3"
+          className="cr-btn-secondary !min-h-[40px] !px-3"
         >
-          <Bell className="w-4 h-4" />
+          <Bell className="w-3.5 h-3.5" />
         </button>
       </div>
     </div>

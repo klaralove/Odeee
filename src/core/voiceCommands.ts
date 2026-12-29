@@ -13,6 +13,7 @@ export type VoiceCommand =
   | { type: 'summarize_articles' }
   | { type: 'open_article'; index?: number }
   | { type: 'expound'; paragraph?: number; question?: string }
+  | { type: 'recap_missed' }
   | { type: 'speak_faster' }
   | { type: 'speak_slower' }
   | { type: 'quiz_me' }
@@ -100,7 +101,7 @@ export function parseVoiceCommand(rawTranscript: string): VoiceCommand {
 
   if (!normalized) return { type: 'speech_text', text: '' };
 
-  // Ignore Course Reader's own "Shall I continue?" prompt if speakers bleed into the mic
+  // Ignore Odee's own "Shall I continue?" prompt if speakers bleed into the mic
   if (/\bshall\s+i\s+continue\b/.test(normalized)) {
     return { type: 'speech_text', text: '' };
   }
@@ -176,6 +177,15 @@ export function parseVoiceCommand(rawTranscript: string): VoiceCommand {
     return { type: 'find_articles', query: text };
   }
 
+  // Match "I zoned out / recap what I missed" BEFORE generic expound
+  if (
+    /\b(?:recap|catch\s+me\s+up|zoned?\s+out|spaced?\s+out|lost\s+track|what\s+did\s+i\s+miss|missed\s+that|missed\s+the\s+last|missed\s+it|tldr|tl\s+dr|summary\s+so\s+far|bring\s+me\s+up\s+to\s+speed)\b/.test(
+      normalized
+    )
+  ) {
+    return { type: 'recap_missed' };
+  }
+
   // Match simple expound/explain phrases ("expound", "stop, can you expound", "can you explain what this is?")
   if (
     /\bexpound\b/.test(normalized) ||
@@ -222,10 +232,12 @@ export function parseVoiceCommand(rawTranscript: string): VoiceCommand {
 
   // Playback & navigation command phrases (anchored/bounded so full-sentence questions still go to Q&A)
   if (
-    /^(?:hey |ok |okay |please |can you |could you )*(?:stop|pause)(?:\s+(?:reading|talking|speaking|now|please|that|it))*$/.test(
+    /^(?:hey |ok |okay |please |can you |could you )*(?:(?:stop|pause)(?:\s+(?:stop|pause))*)(?:\s+(?:reading|talking|speaking|now|please|that|it))*$/.test(
       normalized
     ) ||
-    /^(?:hold on|wait)(?:\s+(?:reading|a second|a sec|please))?$/.test(normalized)
+    /^(?:hold on|wait)(?:\s+(?:hold on|wait))*(?:\s+(?:reading|a second|a sec|please))?$/.test(
+      normalized
+    )
   ) {
     return { type: 'stop' };
   }
@@ -300,6 +312,8 @@ export function formatCommandLabel(cmd: VoiceCommand): string {
       return cmd.index ? `open article ${cmd.index}` : 'open article';
     case 'expound':
       return cmd.paragraph ? `expound paragraph ${cmd.paragraph}` : 'expound';
+    case 'recap_missed':
+      return 'recap what I missed';
     case 'speak_faster':
       return 'speak faster';
     case 'speak_slower':
@@ -349,13 +363,6 @@ export class VoiceCommandController {
     if (!this.isSupported()) {
       const msg = 'Voice commands need Chrome or Edge.';
       addDebugEntry('mic', 'error: speech-recognition-unsupported', false);
-      handlers.onError?.(msg);
-      return false;
-    }
-
-    if (isRunningInIframe()) {
-      const msg = 'Open the app in its own tab to use the mic.';
-      addDebugEntry('mic', 'error: running-in-iframe', false);
       handlers.onError?.(msg);
       return false;
     }
@@ -416,11 +423,12 @@ export class VoiceCommandController {
               .replace(/\s+/g, ' ')
               .trim();
             const startsWithInterrupt =
-              /^(?:hey |ok |okay |please )*(?:stop|pause|hold on|wait)\b/.test(cleanInterimNorm);
+              /^(?:hey |ok |okay |please )*(?:stop|pause|hold on|wait)\b/.test(cleanInterimNorm) ||
+              /\b(?:stop stop|pause pause|wait wait)\b/.test(cleanInterimNorm);
 
             if (
               (interimCmd.type === 'stop' || startsWithInterrupt) &&
-              Date.now() - this.lastInterimStopAt > 1200
+              Date.now() - this.lastInterimStopAt > 900
             ) {
               this.lastInterimStopAt = Date.now();
               addDebugEntry('heard', `"${cleanInterim}" (interim)`);

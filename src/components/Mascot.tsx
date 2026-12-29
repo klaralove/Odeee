@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MutableRefObject } from 'react';
+import { useEffect, useId, useRef, useState, type MutableRefObject } from 'react';
 import type { LipSyncFrame, ReaderStatus } from '../core/types';
 
 interface MascotProps {
@@ -22,6 +22,8 @@ export type MascotExpression =
   | 'paused'
   | 'happy'
   | 'sad';
+
+const INK_COLOR = '#1C1B18';
 
 function resolveMascotExpression(
   status: ReaderStatus,
@@ -58,66 +60,72 @@ function computeMouthPaths(
   if (o < 0.08) {
     if (expression === 'sad') {
       return {
-        mouthD: 'M 114 135 Q 130 120 146 135',
+        mouthD: 'M 118 134 Q 130 123 142 134',
         closed: true,
         tongueD: null,
       };
     }
-    if (buttonHovered) {
-      // Warm, wider smile when cursor is over the button
+    if (buttonHovered || expression === 'happy') {
       return {
-        mouthD: 'M 104 120 Q 130 146 156 120',
+        mouthD: 'M 110 122 Q 130 140 150 122',
         closed: true,
         tongueD: null,
       };
     }
     if (expression === 'thinking') {
       return {
-        mouthD: 'M 118 128 Q 126 123 134 127 Q 140 129 144 124',
+        mouthD: 'M 121 128 Q 127 125 133 128 Q 138 130 141 126',
         closed: true,
         tongueD: null,
       };
     }
-    // Default pleasant smile (not dramatic, clean curve)
+    if (expression === 'listening') {
+      return {
+        mouthD: 'M 122 126 Q 130 131 138 126',
+        closed: true,
+        tongueD: null,
+      };
+    }
+    // Calm, understated resting smile
     return {
-      mouthD: 'M 112 122 Q 130 138 148 122',
+      mouthD: 'M 116 124 Q 130 135 144 124',
       closed: true,
       tongueD: null,
     };
   }
 
-  const widthFactor = 1 + spread * 0.28;
-  const heightFactor = 1 - spread * 0.2;
+  const widthFactor = 1 + spread * 0.24;
+  const heightFactor = 1 - spread * 0.18;
 
-  let baseRx = 10;
-  let baseRy = 6;
+  let baseRx = 8;
+  let baseRy = 5;
   if (o < 0.4) {
     const t = (o - 0.08) / 0.32;
-    baseRx = 8 + t * 6;
-    baseRy = 5 + t * 5;
+    baseRx = 7 + t * 5;
+    baseRy = 4.5 + t * 4.5;
   } else if (o < 0.78) {
     const t = (o - 0.4) / 0.38;
-    baseRx = 14 + t * 8;
-    baseRy = 10 + t * 6;
+    baseRx = 12 + t * 6;
+    baseRy = 9 + t * 5;
   } else {
     const t = (o - 0.78) / 0.22;
-    baseRx = 22 - t * 3;
-    baseRy = 16 + t * 9;
+    baseRx = 18 - t * 2.5;
+    baseRy = 14 + t * 7;
   }
 
-  const rx = Math.max(6, Math.min(26, baseRx * widthFactor));
-  const ry = Math.max(4, Math.min(26, baseRy * heightFactor));
+  const rx = Math.max(5.5, Math.min(22, baseRx * widthFactor));
+  const ry = Math.max(4, Math.min(21, baseRy * heightFactor));
   const cx = 130;
-  const cy = 126;
+  const cy = 127;
 
   const mouthD = `M ${cx - rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx + rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx - rx} ${cy} Z`;
 
   let tongueD: string | null = null;
   if (o >= 0.78) {
-    const trx = rx * 0.58;
-    const tryY = ry * 0.42;
-    const tcy = cy + ry * 0.52;
-    tongueD = `M ${cx - trx} ${tcy} Q ${cx} ${tcy - tryY * 1.4} ${cx + trx} ${tcy} A ${rx * 0.72} ${ry * 0.5} 0 0 1 ${cx - trx} ${tcy} Z`;
+    const trx = rx * 0.56;
+    const tryY = ry * 0.4;
+    const tcy = cy + ry * 0.5;
+    tongueD = `M ${cx - trx} ${tcy} Q ${cx} ${tcy - tryY * 1.3} ${cx + trx} ${tcy} A ${rx * 0.7} ${ry * 0.46} 0 0 1 ${cx - trx} ${tcy} Z`;
   }
 
   return { mouthD, closed: false, tongueD };
@@ -134,6 +142,10 @@ export function Mascot({
   isSad = false,
   isHappy = false,
 }: MascotProps) {
+  const uid = useId().replace(/:/g, '');
+  const gradId = `odee-grad-${uid}`;
+  const sheenId = `odee-sheen-${uid}`;
+
   const bodyGroupRef = useRef<SVGGElement | null>(null);
   const mouthPathRef = useRef<SVGPathElement | null>(null);
   const tonguePathRef = useRef<SVGPathElement | null>(null);
@@ -143,10 +155,12 @@ export function Mascot({
   const [reducedMotion, setReducedMotion] = useState(false);
   const mouseOffsetRef = useRef({ x: 0, y: 0 });
   const bobStartRef = useRef(0);
-  const nextBlinkAtRef = useRef(performance.now() + 3800);
+  const nextBlinkAtRef = useRef(performance.now() + 3600);
   const blinkEndAtRef = useRef(0);
 
   const expression = resolveMascotExpression(status, expoundActive, quizCompleted, isSad, isHappy);
+  const showFineDetails = width >= 64;
+  const isActiveHalo = status === 'listening' || status === 'reading' || status === 'answering';
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -157,28 +171,25 @@ export function Mascot({
     return () => mq.removeEventListener?.('change', handler);
   }, []);
 
-  // Track cursor movement in ref to eliminate React re-render glitching
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       const cx = window.innerWidth / 2;
       const cy = window.innerHeight / 2;
       mouseOffsetRef.current = {
-        x: Math.max(-3, Math.min(3, (e.clientX - cx) * 0.012)),
-        y: Math.max(-2, Math.min(2, (e.clientY - cy) * 0.012)),
+        x: Math.max(-2.6, Math.min(2.6, (e.clientX - cx) * 0.01)),
+        y: Math.max(-1.8, Math.min(1.8, (e.clientY - cy) * 0.01)),
       };
     };
     window.addEventListener('mousemove', handleMouseMove);
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, []);
 
-  // Trigger 4px sentence start bob
   useEffect(() => {
     if (status === 'reading' || status === 'answering') {
       bobStartRef.current = performance.now();
     }
   }, [sentencePulse, status]);
 
-  // Main 60fps animation loop: handles mouth, idle breath, eye pupil tracking, and 4-second blinks
   useEffect(() => {
     let rafId = 0;
 
@@ -196,7 +207,7 @@ export function Mascot({
       );
       if (mouthPathRef.current) {
         mouthPathRef.current.setAttribute('d', mouthD);
-        mouthPathRef.current.setAttribute('fill', closed ? 'none' : '#111111');
+        mouthPathRef.current.setAttribute('fill', closed ? 'none' : INK_COLOR);
       }
       if (tonguePathRef.current) {
         if (tongueD) {
@@ -207,11 +218,14 @@ export function Mascot({
         }
       }
 
-      // 2. Eye pupil tracking + unified 4-second blinking
+      // 2. Calm eye tracking + randomized natural blinking
       if (!reducedMotion) {
         if (now >= nextBlinkAtRef.current) {
-          blinkEndAtRef.current = now + 130;
-          nextBlinkAtRef.current = now + 4000;
+          blinkEndAtRef.current = now + 120;
+          const isDoubleBlink = Math.random() < 0.14;
+          nextBlinkAtRef.current = isDoubleBlink
+            ? now + 230
+            : now + 3000 + Math.random() * 3400;
         }
         const isBlinking = now < blinkEndAtRef.current;
         const eyeScaleY = isBlinking ? 0.1 : 1;
@@ -221,33 +235,33 @@ export function Mascot({
         if (rightEyeGroupRef.current) rightEyeGroupRef.current.style.transform = eyeTransform;
       }
 
-      // 3. Body squash & stretch + idle breath
+      // 3. Subtle breathing + gentle posture shift
       if (bodyGroupRef.current && !reducedMotion) {
         let scaleX = 1;
         let scaleY = 1;
         let translateY = 0;
         let rotateDeg = 0;
 
-        if (status === 'idle') {
-          const breath = (Math.sin((now / 3000) * Math.PI * 2) + 1) * 0.5;
-          const s = 1 + breath * 0.015;
-          scaleX = s;
-          scaleY = s;
+        if (status === 'idle' || status === 'paused') {
+          const breath = (Math.sin((now / 3600) * Math.PI * 2) + 1) * 0.5;
+          translateY = -1.6 * breath;
+          scaleX = 1 + breath * 0.008;
+          scaleY = 1 - breath * 0.006;
         } else {
-          scaleY = 1 + 0.03 * effectiveOpenness;
-          scaleX = 1 - 0.02 * effectiveOpenness;
+          scaleY = 1 + 0.022 * effectiveOpenness;
+          scaleX = 1 - 0.015 * effectiveOpenness;
         }
 
         if (status === 'listening') {
-          rotateDeg = 6;
+          rotateDeg = 3;
         } else if (expression === 'thinking') {
-          rotateDeg = -4;
+          rotateDeg = -2.5;
         }
 
         if (activeSpeaking && bobStartRef.current > 0) {
           const elapsed = now - bobStartRef.current;
           if (elapsed < 260) {
-            translateY = -4 * Math.sin((elapsed / 260) * Math.PI);
+            translateY += -3 * Math.sin((elapsed / 260) * Math.PI);
           }
         }
 
@@ -270,84 +284,115 @@ export function Mascot({
       aria-label={`Mascot status: ${status}, expression: ${expression}`}
     >
       <svg
-        viewBox="0 0 260 198"
+        viewBox="0 0 260 208"
         className="w-full h-auto overflow-visible block"
         role="img"
         aria-hidden="true"
       >
+        <defs>
+          <linearGradient id={gradId} x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stopColor="#F7DC76" />
+            <stop offset="55%" stopColor="#F2C94C" />
+            <stop offset="100%" stopColor="#E4B331" />
+          </linearGradient>
+          <radialGradient id={sheenId} cx="42%" cy="28%" r="48%">
+            <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.34" />
+            <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+
+        {/* Grounded ambient contact shadow */}
+        {showFineDetails && (
+          <ellipse cx="130" cy="193" rx="54" ry="7" fill="#1C1B18" opacity="0.1" />
+        )}
+
+        {/* Soft halo ring only when actively listening or speaking */}
+        {isActiveHalo && (
+          <ellipse
+            cx="130"
+            cy="118"
+            rx="84"
+            ry="76"
+            fill="none"
+            stroke="#F2C94C"
+            strokeWidth={showFineDetails ? '3' : '5'}
+            opacity="0.32"
+          />
+        )}
+
         <g ref={bodyGroupRef} style={{ transformOrigin: '130px 180px' }}>
-          {/* Main Yellow Blob Body */}
+          {/* Smooth organic rounded pebble silhouette */}
           <path
-            d="M 60 198
-               C 50 165, 50 112, 66 84
-               C 76 66, 90 56, 102 54
-               L 111 36
-               L 122 52
-               L 131 32
-               L 140 52
-               L 150 37
-               L 158 54
-               C 172 56, 185 66, 194 84
-               C 210 112, 210 165, 200 198
-               Z"
-            fill="#FFE600"
-            stroke="none"
+            d="M 130 40
+               C 168 40, 200 69, 204 114
+               C 208 156, 184 186, 130 186
+               C 76 186, 52 156, 56 114
+               C 60 69, 92 40, 130 40 Z"
+            fill={`url(#${gradId})`}
           />
 
-          {/* Subtle friendly rosy cheeks when smiling */}
-          {expression !== 'sad' && (
-            <g>
-              <ellipse cx="86" cy="115" rx="7.5" ry="4" fill="#FF9E6D" opacity="0.45" />
-              <ellipse cx="174" cy="115" rx="7.5" ry="4" fill="#FF9E6D" opacity="0.45" />
+          {/* Subtle warm top sheen for quiet sculptural depth */}
+          <path
+            d="M 130 40
+               C 168 40, 200 69, 204 114
+               C 208 156, 184 186, 130 186
+               C 76 186, 52 156, 56 114
+               C 60 69, 92 40, 130 40 Z"
+            fill={`url(#${sheenId})`}
+          />
+
+          {/* Soft understated rosy cheeks on larger sizes */}
+          {showFineDetails && expression !== 'sad' && (
+            <g opacity="0.24">
+              <ellipse cx="83" cy="117" rx="8" ry="4.5" fill="#DF7D54" />
+              <ellipse cx="177" cy="117" rx="8" ry="4.5" fill="#DF7D54" />
             </g>
           )}
 
-          {/* Subtle sad eyebrows when moving away */}
+          {/* Subtle eyebrows for sad / thinking states */}
           {expression === 'sad' && (
-            <g>
-              <path
-                d="M 97 81 Q 107 86 117 81"
-                fill="none"
-                stroke="#111111"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-              />
-              <path
-                d="M 143 81 Q 153 86 163 81"
-                fill="none"
-                stroke="#111111"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-              />
+            <g fill="none" stroke={INK_COLOR} strokeWidth="2.4" strokeLinecap="round">
+              <path d="M 94 84 Q 102 88 110 83" />
+              <path d="M 150 83 Q 158 88 166 84" />
+            </g>
+          )}
+          {expression === 'thinking' && showFineDetails && (
+            <g fill="none" stroke={INK_COLOR} strokeWidth="2.2" strokeLinecap="round" opacity="0.72">
+              <path d="M 94 85 Q 102 82 110 84" />
+              <path d="M 150 81 Q 158 78 166 82" />
             </g>
           )}
 
-          {/* Clean, calm open eyes with white specular highlight */}
+          {/* Calm, wider-set espresso eyes */}
           <g>
-            <g ref={leftEyeGroupRef} style={{ transformOrigin: '106px 97px' }}>
-              <ellipse cx="106" cy="97" rx="7.5" ry="11" fill="#111111" />
-              <circle cx="108.5" cy="93" r="2.4" fill="#FFFFFF" />
+            <g ref={leftEyeGroupRef} style={{ transformOrigin: '102px 101px' }}>
+              <ellipse cx="102" cy="101" rx="6.2" ry="8.8" fill={INK_COLOR} />
+              {showFineDetails && (
+                <circle cx="104" cy="97.8" r="2" fill="#FFFFFF" opacity="0.9" />
+              )}
             </g>
-            <g ref={rightEyeGroupRef} style={{ transformOrigin: '154px 97px' }}>
-              <ellipse cx="154" cy="97" rx="7.5" ry="11" fill="#111111" />
-              <circle cx="156.5" cy="93" r="2.4" fill="#FFFFFF" />
+            <g ref={rightEyeGroupRef} style={{ transformOrigin: '158px 101px' }}>
+              <ellipse cx="158" cy="101" rx="6.2" ry="8.8" fill={INK_COLOR} />
+              {showFineDetails && (
+                <circle cx="160" cy="97.8" r="2" fill="#FFFFFF" opacity="0.9" />
+              )}
             </g>
           </g>
 
-          {/* Simple mouth line */}
+          {/* Refined mouth curve */}
           <path
             ref={mouthPathRef}
-            d="M 112 122 Q 130 138 148 122"
+            d="M 116 124 Q 130 135 144 124"
             fill="none"
-            stroke="#111111"
-            strokeWidth="3"
+            stroke={INK_COLOR}
+            strokeWidth="2.5"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
           <path
             ref={tonguePathRef}
             d=""
-            fill="#FFF6A8"
+            fill="#F9E59A"
             style={{ display: 'none' }}
           />
         </g>

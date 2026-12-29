@@ -356,7 +356,7 @@ export async function fetchAndExtractCourseUrl(rawInputUrl: string): Promise<Cou
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: {
         'User-Agent':
-          'Mozilla/5.0 (compatible; ChideraOdesigo/1.0; +https://chidera-odesigo.local)',
+          'Mozilla/5.0 (compatible; Odee/1.0; +https://odee.local)',
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
       },
     });

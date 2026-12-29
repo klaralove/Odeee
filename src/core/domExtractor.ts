@@ -70,7 +70,7 @@ export function findMainContentRoot(doc: Document | Element): Element {
 }
 
 /**
- * Remove existing Course Reader numbered badges and highlights before re-extracting.
+ * Remove existing Odee numbered badges and highlights before re-extracting.
  */
 export function clearInjectedMarkers(root: Document | Element = document): void {
   root.querySelectorAll(`[${BADGE_ATTR}]`).forEach((el) => el.remove());

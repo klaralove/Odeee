@@ -8,6 +8,7 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "build:web": "vite build",
+    "build:extension": "vite build --config vite.extension.config.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
@@ -16,8 +17,10 @@
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@fontsource/barlow-condensed": "^5.3.0",
     "@fontsource/bricolage-grotesque": "^5.3.0",
+    "@fontsource/dm-sans": "^6.0.0",
     "@fontsource/familjen-grotesk": "^5.3.0",
     "@fontsource/montserrat": "^5.3.0",
+    "@fontsource/source-serif-4": "^6.0.0",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

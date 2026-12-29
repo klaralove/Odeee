@@ -1,4 +1,4 @@
-# Course Reader
+# Odee
 
 A Manifest V3 Chrome extension with a side panel and a local Node.js/Express server (`localhost:3000`) powered exclusively by Google Gemini (`@google/genai`). It reads course pages, PDFs, and EPUBs aloud, obeys continuous voice commands, rewrites paragraphs for natural listening, and explains concepts on request.
 
@@ -40,7 +40,7 @@ A Manifest V3 Chrome extension with a side panel and a local Node.js/Express ser
    1. Open `chrome://extensions` in Google Chrome.
    2. Enable **Developer mode** (top-right toggle).
    3. Click **Load unpacked** and select the generated `extension/` folder inside this repository.
-   4. Navigate to a logged-in BlueDot course page (or any web article), then click the **Course Reader** extension icon to open the side panel.
+   4. Navigate to a logged-in BlueDot course page (or any web article), then click the **Odee** extension icon to open the side panel.
 
 ## Headphones Recommended
 

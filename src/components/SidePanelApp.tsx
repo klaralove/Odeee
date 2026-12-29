@@ -8,13 +8,14 @@ import {
   FileText,
   Gauge,
   Globe,
-  Headphones,
+  History,
   Link2,
   Loader2,
-  LogOut,
+  MessageSquare,
   Mic,
   MicOff,
   Moon,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
@@ -25,7 +26,6 @@ import {
   SkipForward,
   Sparkles,
   Square,
-  Sun,
   Timer,
   Upload,
   Volume2,
@@ -40,6 +40,7 @@ import {
   syncUserProfileDoc,
   type User,
 } from '../core/firebase';
+import { useToast } from './ToastProvider';
 import {
   checkQuizAnswerWithServer,
   cleanParagraphWithServer,
@@ -52,11 +53,23 @@ import {
   requestQuizQuestions,
   requestRelatedArticles,
   sanitizeExternalUrl,
-  summarizeParagraphWithServer,
 } from '../core/apiClient';
 import type { PageBridge } from '../core/bridge';
 import { fuzzyMatchStartQuery } from '../core/domExtractor';
-import { parseEpubFile, parsePdfFile } from '../core/fileParser';
+import {
+  buildPastedTextSource,
+  DEFAULT_WELCOME_SOURCE,
+  parseUploadedDocument,
+} from '../core/readingSources';
+import {
+  deleteNoteFromCloud,
+  pushNoteToCloud,
+  pushQuizAttemptToCloud,
+  scheduleLibraryItemSync,
+  scheduleSettingsSync,
+  scheduleStudyDaySync,
+  syncAllFromCloud,
+} from '../core/cloudSync';
 import {
   addStudyMinutes,
   clampSpeed,
@@ -64,6 +77,7 @@ import {
   DEFAULT_SETTINGS,
   getCachedCleanText,
   getSavedProgress,
+  getTodayDateKey,
   loadNotes,
   loadSettings,
   loadStudyLog,
@@ -71,10 +85,20 @@ import {
   removeUnfinishedCourse,
   saveNotesList,
   saveProgress,
+  saveQuizAttempt,
   saveSettings,
+  saveSourceContent,
   setCachedCleanText,
+  upsertLibraryItem,
   upsertUnfinishedCourse,
 } from '../core/storage';
+import {
+  loadAppearancePrefs,
+  loadNoteComments,
+  saveAppearancePrefs,
+  type NoteCommentsMap,
+  type ReaderAppearancePrefs,
+} from '../core/readerPrefs';
 import {
   cleanTextDeterministic,
   describeVisualBlockFallback,
@@ -98,6 +122,7 @@ import type {
   QuizQuestion,
   ReaderSettings,
   ReaderStatus,
+  RelatedArticle,
   SavedNote,
   ServerHealth,
   StudyLog,
@@ -115,6 +140,7 @@ import {
   VoiceCommandController,
   type VoiceCommand,
 } from '../core/voiceCommands';
+import { BookReaderSurface, type ActiveWordPointer } from './BookReaderSurface';
 import { ExpoundPanel } from './ExpoundPanel';
 import { Mascot } from './Mascot';
 import { NotesPanel } from './NotesPanel';
@@ -124,15 +150,35 @@ import {
   PomodoroDrawer,
 } from './PomodoroTimer';
 import { QuizPanel } from './QuizPanel';
+import { PasteTextModal, ReaderDiagnosticsDrawer } from './ReaderModals';
+import { ReaderSettingsDrawer } from './ReaderSettingsDrawer';
 import { StudyCalendar } from './StudyCalendar';
 
 type PanelView = 'paragraphs' | 'expound' | 'quiz' | 'notes' | 'calendar';
 
 interface SidePanelAppProps {
-  bridge: PageBridge;
+  bridge?: PageBridge;
   isExtension?: boolean;
   onActiveParagraphChange?: (index: number | null) => void;
   onNavigateExternal?: (url: string) => void;
+  initialSource?: CourseSource | null;
+  initialParagraphIndex?: number;
+  autoPlayOnMount?: boolean;
+  onBackToHome?: () => void;
+  onOpenSettings?: () => void;
+  onOpenSearch?: () => void;
+  onOpenNotebook?: (tab?: 'notes' | 'chats' | 'activity') => void;
+  onExplainIntoChat?: (payload: {
+    sourceId: string;
+    paragraphIndex: number;
+    question?: string;
+    answer: string;
+    articles?: RelatedArticle[];
+    grounded?: boolean;
+  }) => void;
+  onSourceLoaded?: (source: CourseSource) => void;
+  assistantOpen?: boolean;
+  onToggleAssistant?: () => void;
 }
 
 const GEMINI_VOICES = [
@@ -154,16 +200,29 @@ export function SidePanelApp({
   isExtension = false,
   onActiveParagraphChange,
   onNavigateExternal,
+  initialSource,
+  initialParagraphIndex,
+  autoPlayOnMount = false,
+  onBackToHome,
+  onOpenSettings,
+  onOpenSearch,
+  onOpenNotebook,
+  onExplainIntoChat,
+  onSourceLoaded,
+  assistantOpen,
+  onToggleAssistant,
 }: SidePanelAppProps) {
+  const { showToast } = useToast();
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [source, setSource] = useState<CourseSource | null>(null);
+  const [source, setSource] = useState<CourseSource | null>(initialSource ?? null);
   const [activeView, setActiveView] = useState<PanelView>('paragraphs');
   const [status, setStatus] = useState<ReaderStatus>('idle');
-  const [currentParaIndex, setCurrentParaIndex] = useState<number>(1);
+  const [currentParaIndex, setCurrentParaIndex] = useState<number>(initialParagraphIndex ?? 1);
   const [currentSentenceText, setCurrentSentenceText] = useState<string>('');
+  const [activeWord, setActiveWord] = useState<ActiveWordPointer | null>(null);
   const [pauseAtParagraph, setPauseAtParagraph] = useState<number | null>(null);
   const [savedResumePara, setSavedResumePara] = useState<number | null>(null);
   const [sentencePulse, setSentencePulse] = useState(0);
@@ -182,6 +241,17 @@ export function SidePanelApp({
   const [switchingVoice, setSwitchingVoice] = useState(false);
   const [rateLimitNotice, setRateLimitNotice] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (initialSource) {
+      setSource(initialSource);
+      const startAt =
+        initialParagraphIndex && initialParagraphIndex > 0 ? initialParagraphIndex : 1;
+      setCurrentParaIndex(startAt);
+      currentParaRef.current = startAt;
+      onSourceLoaded?.(initialSource);
+    }
+  }, [initialSource, initialParagraphIndex, onSourceLoaded]);
+
   const [micListening, setMicListening] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastCommandLabel, setLastCommandLabel] = useState<string | null>(null);
@@ -193,8 +263,21 @@ export function SidePanelApp({
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showVoiceMenu, setShowVoiceMenu] = useState(false);
+  const [showSleepMenu, setShowSleepMenu] = useState(false);
   const [showSectionSearch, setShowSectionSearch] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+
+  // Reader appearance (Aa) prefs & personal note takeaways (local UI prefs)
+  const [appearancePrefs, setAppearancePrefs] = useState<ReaderAppearancePrefs>(() =>
+    loadAppearancePrefs()
+  );
+  const [noteComments, setNoteComments] = useState<NoteCommentsMap>(() => loadNoteComments());
+
+  // Sleep timer state ('off' | 'end' | minutes)
+  const [sleepMode, setSleepMode] = useState<'off' | 'end' | number>('off');
+  const [sleepTargetAt, setSleepTargetAt] = useState<number | null>(null);
+  const [sleepSecondsLeft, setSleepSecondsLeft] = useState<number>(0);
+  const sleepEndSectionRef = useRef<number | null>(null);
 
   const [startQuery, setStartQuery] = useState('');
   const [courseUrlInput, setCourseUrlInput] = useState('');
@@ -203,6 +286,9 @@ export function SidePanelApp({
   const [urlError, setUrlError] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [showPasteTextModal, setShowPasteTextModal] = useState(false);
+  const [pasteTextTitle, setPasteTextTitle] = useState('');
+  const [pasteTextContent, setPasteTextContent] = useState('');
 
   // Expound & Q&A state
   const [expoundResult, setExpoundResult] = useState<ExpoundResult | null>(null);
@@ -211,12 +297,6 @@ export function SidePanelApp({
   const [loadingArticlesSummary, setLoadingArticlesSummary] = useState(false);
   const [expoundError, setExpoundError] = useState<string | null>(null);
   const [awaitingContinue, setAwaitingContinue] = useState(false);
-
-  // Per-paragraph one-sentence Gemini summary state
-  const [paragraphSummaries, setParagraphSummaries] = useState<Record<string, string>>({});
-  const [expandedSummaries, setExpandedSummaries] = useState<Record<string, boolean>>({});
-  const [summarizingParagraphs, setSummarizingParagraphs] = useState<Record<string, boolean>>({});
-  const [summaryErrors, setSummaryErrors] = useState<Record<string, string>>({});
 
   // Quiz state
   const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([]);
@@ -272,7 +352,6 @@ export function SidePanelApp({
   const quizQuestionsRef = useRef<QuizQuestion[]>([]);
   const quizIndexRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const paragraphItemRefs = useRef<Record<number, HTMLLIElement | null>>({});
   const lastExtractedUrlRef = useRef<string>('');
   const urlChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -291,7 +370,15 @@ export function SidePanelApp({
 
   // Close open dropdown menus on outside click or Escape
   useEffect(() => {
-    if (!showSourceMenu && !showToolsMenu && !showSpeedMenu && !showVoiceMenu) return;
+    if (
+      !showSourceMenu &&
+      !showToolsMenu &&
+      !showSpeedMenu &&
+      !showVoiceMenu &&
+      !showSleepMenu
+    ) {
+      return;
+    }
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-dropdown-root="true"]')) return;
@@ -299,6 +386,7 @@ export function SidePanelApp({
       setShowToolsMenu(false);
       setShowSpeedMenu(false);
       setShowVoiceMenu(false);
+      setShowSleepMenu(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -306,6 +394,7 @@ export function SidePanelApp({
         setShowToolsMenu(false);
         setShowSpeedMenu(false);
         setShowVoiceMenu(false);
+        setShowSleepMenu(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -314,7 +403,7 @@ export function SidePanelApp({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [showSourceMenu, showSpeedMenu, showToolsMenu, showVoiceMenu]);
+  }, [showSourceMenu, showSpeedMenu, showToolsMenu, showVoiceMenu, showSleepMenu]);
 
   // Observe Firebase Google authentication state
   useEffect(() => {
@@ -324,18 +413,33 @@ export function SidePanelApp({
       if (user) {
         setAuthError(null);
         void syncUserProfileDoc(user).catch(() => undefined);
+        if (isExtension) {
+          void syncAllFromCloud(user)
+            .then(async () => {
+              const [freshSettings, freshNotes, freshCourses, freshLog] = await Promise.all([
+                loadSettings(),
+                loadNotes(),
+                loadUnfinishedCourses(),
+                loadStudyLog(),
+              ]);
+              settingsRef.current = freshSettings;
+              setSettings(freshSettings);
+              setNotes(freshNotes);
+              setUnfinishedCourses(freshCourses);
+              setStudyLog(freshLog);
+            })
+            .catch(() => undefined);
+        }
       }
     });
     return unsub;
-  }, []);
+  }, [isExtension]);
 
   // Check speech support / iframe environment, subscribe to live debug log, and track mic permission state
   useEffect(() => {
     const unsub = subscribeDebugLog(setDebugEntries);
     if (!hasSpeechRecognitionSupport()) {
       setMicError('Voice commands need Chrome or Edge.');
-    } else if (isRunningInIframe()) {
-      setMicError('Open the app in its own tab to use the mic.');
     }
 
     let permStatus: PermissionStatus | null = null;
@@ -382,20 +486,77 @@ export function SidePanelApp({
     };
   }, []);
 
-  // Automatically scroll the active paragraph item into view while reading
-  useEffect(() => {
-    if (status !== 'reading' || activeView !== 'paragraphs') return;
-    const activeEl = paragraphItemRefs.current[currentParaIndex];
-    if (activeEl) {
-      activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }, [activeView, currentParaIndex, status]);
-
-  // Sync active theme attribute for CSS variable palette switching
+  // Sync active theme attribute for Paper / Sepia / Dark palette switching
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.documentElement.dataset.theme = settings.darkMode ? 'dark' : 'light';
-  }, [settings.darkMode]);
+    if (settings.darkMode) {
+      document.documentElement.dataset.theme = 'dark';
+    } else if (appearancePrefs.theme === 'sepia') {
+      document.documentElement.dataset.theme = 'sepia';
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+  }, [settings.darkMode, appearancePrefs.theme]);
+
+  // Keep screen awake while actively reading/listening (graceful no-op if unsupported)
+  useEffect(() => {
+    if (status !== 'reading' || typeof navigator === 'undefined') return;
+    const wl = (navigator as Navigator & { wakeLock?: { request: (t: 'screen') => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+    if (!wl) return;
+    let sentinel: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+    const acquire = async () => {
+      try {
+        const next = await wl.request('screen');
+        if (cancelled) {
+          void next.release().catch(() => undefined);
+          return;
+        }
+        sentinel = next;
+      } catch {
+        // Ignore if browser blocks wake lock (low battery / background tab)
+      }
+    };
+    void acquire();
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void acquire();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisChange);
+      if (sentinel) {
+        void sentinel.release().catch(() => undefined);
+      }
+    };
+  }, [status]);
+
+  // Sleep timer countdown handler
+  useEffect(() => {
+    if (typeof sleepMode !== 'number' || !sleepTargetAt) return;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((sleepTargetAt - Date.now()) / 1000));
+      setSleepSecondsLeft(left);
+      if (left === 0) {
+        setSleepMode('off');
+        setSleepTargetAt(null);
+        sleepEndSectionRef.current = null;
+        if (isReadingRef.current) {
+          isReadingRef.current = false;
+          audioController.stop((frame) => {
+            lipSyncRef.current = frame;
+          });
+          setStatus('paused');
+          setLastCommandLabel('Sleep timer paused playback');
+        }
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [sleepMode, sleepTargetAt]);
 
   // Load persisted settings, notes, study log, and server health on mount
   useEffect(() => {
@@ -419,7 +580,14 @@ export function SidePanelApp({
         darkMode: Boolean(loadedSettings.darkMode),
       };
       if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = cleanSettings.darkMode ? 'dark' : 'light';
+        const savedPrefs = loadAppearancePrefs();
+        if (cleanSettings.darkMode) {
+          document.documentElement.dataset.theme = 'dark';
+        } else if (savedPrefs.theme === 'sepia') {
+          document.documentElement.dataset.theme = 'sepia';
+        } else {
+          document.documentElement.removeAttribute('data-theme');
+        }
       }
       audioController.setVolume(cleanSettings.volume);
       setSettings(cleanSettings);
@@ -450,26 +618,20 @@ export function SidePanelApp({
           setUsingDeviceVoice(true);
           setDeviceVoiceName(resolveBrowserVoice(cleanSettings.deviceVoice).voiceName);
           setGeminiTtsError(
-            cleanSettings.ttsProvider === 'fish'
-              ? 'FISH_AUDIO_API_KEY is not configured — using free device voice.'
-              : 'Voice API key is not configured — using free device voice.'
+            'Cloud voice is unavailable right now — using your device voice.'
           );
         } else if (cleanSettings.ttsProvider !== 'browser') {
           setUsingDeviceVoice(false);
           setActiveCloudSource(wantsFish ? 'fish' : 'gemini');
-          setActiveCloudLabel(wantsFish ? 'Fish Audio' : cleanSettings.voice);
+          setActiveCloudLabel(wantsFish ? 'Cloud voice' : cleanSettings.voice);
           setGeminiTtsError(null);
         }
-      } catch (err) {
+      } catch {
         setServerHealth(null);
         if (cleanSettings.ttsProvider !== 'browser') {
           setUsingDeviceVoice(true);
           setDeviceVoiceName(resolveBrowserVoice(cleanSettings.deviceVoice).voiceName);
-          setGeminiTtsError(
-            err instanceof Error
-              ? `HTTP 0: ${err.message}`
-              : 'HTTP 0: Unable to reach Chidera-Odesigo server.'
-          );
+          setGeminiTtsError("Odee couldn't connect right now — using your device voice.");
         }
       }
     })();
@@ -491,7 +653,11 @@ export function SidePanelApp({
   useEffect(() => {
     if (status !== 'reading' && status !== 'answering') return;
     const interval = setInterval(() => {
-      void addStudyMinutes(0.25).then(setStudyLog);
+      const s = sourceRef.current;
+      void addStudyMinutes(
+        0.25,
+        s ? { sourceId: s.id, sourceTitle: s.title } : undefined
+      ).then(setStudyLog);
     }, 15000);
     return () => clearInterval(interval);
   }, [status]);
@@ -516,7 +682,11 @@ export function SidePanelApp({
         setLastCommandLabel('Focus timer complete!');
         playPomodoroChime(clampVolume(settingsRef.current.volume));
         addDebugEntry('voice', `Pomodoro focus timer finished (${pomodoroDurationMin}m)`, true);
-        void addStudyMinutes(pomodoroDurationMin).then(setStudyLog);
+        const s = sourceRef.current;
+        void addStudyMinutes(
+          pomodoroDurationMin,
+          s ? { sourceId: s.id, sourceTitle: s.title } : undefined
+        ).then(setStudyLog);
       }
     };
 
@@ -567,12 +737,14 @@ export function SidePanelApp({
     settingsRef.current = next;
     setSettings(next);
     void saveSettings(next);
+    scheduleSettingsSync(next);
   }, []);
 
   const buildSpeakOptions = useCallback(
     (callbacks?: {
       provider?: ReaderSettings['ttsProvider'];
       onSentenceStart?: (text: string) => void;
+      onWordProgress?: AudioSpeakOptions['onWordProgress'];
     }): AudioSpeakOptions => ({
       baseUrl: settingsRef.current.serverBaseUrl,
       getVoice: () => settingsRef.current.voice,
@@ -588,6 +760,7 @@ export function SidePanelApp({
         setSentencePulse((n) => n + 1);
         callbacks?.onSentenceStart?.(text);
       },
+      onWordProgress: callbacks?.onWordProgress,
       onLipSync: (frame: LipSyncFrame) => {
         lipSyncRef.current = frame;
       },
@@ -700,6 +873,7 @@ export function SidePanelApp({
   const stopReading = useCallback(() => {
     readingSessionRef.current++;
     isReadingRef.current = false;
+    setActiveWord(null);
     audioController.stop((frame) => {
       lipSyncRef.current = frame;
     });
@@ -719,6 +893,7 @@ export function SidePanelApp({
     setPreviewingVoice(false);
     setAwaitingContinueSync(false);
     setCurrentSentenceText('');
+    setActiveWord(null);
     keepCurrentPositionRef.current = true;
     audioController.stop((frame) => {
       lipSyncRef.current = frame;
@@ -764,6 +939,16 @@ export function SidePanelApp({
       quizActiveRef.current = false;
       setStatus('reading');
 
+      // Resume hands-free listening automatically if the user has voice control enabled
+      if (
+        settingsRef.current.micEnabled &&
+        !voiceRef.current.isActive() &&
+        !micPermissionDenied &&
+        hasSpeechRecognitionSupport()
+      ) {
+        void startVoiceRecognitionRef.current?.();
+      }
+
       currentSentenceRef.current = startSentenceIdx;
       nextSentenceOffsetRef.current = startSentenceIdx;
 
@@ -775,6 +960,19 @@ export function SidePanelApp({
             const sentCount = Math.max(1, splitIntoSentences(sText).length);
             nextSentenceOffsetRef.current += sentCount;
             setCurrentSentenceText(sText);
+            setActiveWord({
+              paragraphIndex: currentParaRef.current,
+              spokenText: sText,
+              charIndex: 0,
+              charLength: 1,
+            });
+          },
+          onWordProgress: (info) => {
+            if (!isReadingRef.current || readingSessionRef.current !== sessionId) return;
+            setActiveWord({
+              paragraphIndex: currentParaRef.current,
+              ...info,
+            });
           },
         }),
         paragraphs: activeSource.paragraphs,
@@ -799,13 +997,13 @@ export function SidePanelApp({
           nextSentenceOffsetRef.current = initialOffset;
           setCurrentParaIndex(paraIdx);
           onActiveParagraphChange?.(paraIdx);
-          if (activeSource.type === 'website' && !activeSource.isRemoteExtract) {
+          if (activeSource.type === 'website' && !activeSource.isRemoteExtract && bridge) {
             void bridge.highlightParagraph(paraIdx);
           }
           void saveProgress(activeSource.id, paraIdx);
           if (paraIdx < activeSource.paragraphs.length) {
             setSavedResumePara(paraIdx > 1 ? paraIdx : null);
-            void upsertUnfinishedCourse({
+            const libEntry = {
               id: activeSource.id,
               title: activeSource.title,
               type: activeSource.type,
@@ -814,14 +1012,29 @@ export function SidePanelApp({
               currentParagraph: paraIdx,
               totalParagraphs: activeSource.paragraphs.length,
               updatedAt: Date.now(),
-            }).then(setUnfinishedCourses);
+            };
+            void upsertLibraryItem(libEntry);
+            scheduleLibraryItemSync(libEntry);
+            void upsertUnfinishedCourse(libEntry).then(setUnfinishedCourses);
           }
         },
         shouldPauseAfterParagraph: (paraIdx) =>
-          pauseAtRef.current !== null && paraIdx >= pauseAtRef.current,
+          (pauseAtRef.current !== null && paraIdx >= pauseAtRef.current) ||
+          (sleepEndSectionRef.current !== null && paraIdx >= sleepEndSectionRef.current),
       });
 
       if (!completed || !isReadingRef.current || readingSessionRef.current !== sessionId) {
+        return;
+      }
+
+      if (sleepEndSectionRef.current !== null && currentParaRef.current >= sleepEndSectionRef.current) {
+        sleepEndSectionRef.current = null;
+        setSleepMode('off');
+        setSleepTargetAt(null);
+        setSleepSecondsLeft(0);
+        isReadingRef.current = false;
+        setStatus('paused');
+        setLastCommandLabel('Sleep timer paused at end of section');
         return;
       }
 
@@ -830,7 +1043,7 @@ export function SidePanelApp({
         setPauseAtParagraph(null);
         isReadingRef.current = false;
         setStatus('paused');
-        setLastCommandLabel(`Paused after paragraph ${pausedAfter}`);
+        setLastCommandLabel(`Paused after section ${pausedAfter}`);
         return;
       }
 
@@ -838,9 +1051,31 @@ export function SidePanelApp({
       lipSyncRef.current = { openness: 0, spread: 0 };
       setStatus('finished');
       setCurrentSentenceText('');
+      setActiveWord(null);
       setSavedResumePara(null);
+      const finishedEntry: UnfinishedCourseEntry = {
+        id: activeSource.id,
+        title: activeSource.title,
+        type: activeSource.type,
+        url: activeSource.url,
+        fileName: activeSource.fileName,
+        currentParagraph: activeSource.paragraphs.length,
+        totalParagraphs: activeSource.paragraphs.length,
+        updatedAt: Date.now(),
+        completed: true,
+        finishedAt: Date.now(),
+      };
+      void upsertLibraryItem(finishedEntry);
+      scheduleLibraryItemSync(finishedEntry);
       void removeUnfinishedCourse(activeSource.id).then(setUnfinishedCourses);
-      void addStudyMinutes(0.5).then(setStudyLog);
+      void addStudyMinutes(0.5, {
+        sourceId: activeSource.id,
+        sourceTitle: activeSource.title,
+      }).then((nextLog) => {
+        setStudyLog(nextLog);
+        const today = getTodayDateKey();
+        if (nextLog[today]) scheduleStudyDaySync(today, nextLog[today]);
+      });
     },
     [
       bridge,
@@ -853,6 +1088,18 @@ export function SidePanelApp({
       stopReading,
     ]
   );
+
+  const autoPlayedSourceIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!autoPlayOnMount || !source || source.paragraphs.length === 0) return;
+    if (autoPlayedSourceIdRef.current === source.id) return;
+    autoPlayedSourceIdRef.current = source.id;
+    const startIdx = initialParagraphIndex && initialParagraphIndex > 0 ? initialParagraphIndex : 1;
+    const timer = window.setTimeout(() => {
+      void startReadingFrom(startIdx, 0);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [autoPlayOnMount, source, initialParagraphIndex, startReadingFrom]);
 
   const handleVoiceChange = useCallback(
     (newVoice: string) => {
@@ -970,11 +1217,11 @@ export function SidePanelApp({
         if (res.source === 'fish') {
           setPreviewSourceNotice(`Preview played via ${res.voiceName}`);
         } else if (res.source === 'gemini') {
-          setPreviewSourceNotice(`Preview played via Gemini voice: ${res.voiceName}`);
+          setPreviewSourceNotice(`Preview played via cloud voice: ${res.voiceName}`);
         } else {
           setDeviceVoiceName(res.voiceName);
           setPreviewSourceNotice(
-            `Preview played via Free Device voice: ${res.voiceName}${
+            `Preview played via device voice: ${res.voiceName}${
               providerForPreview !== 'browser' && res.error ? ` (${res.error})` : ''
             }`
           );
@@ -992,6 +1239,7 @@ export function SidePanelApp({
   // Extract active page and restore saved progress
   const extractCurrentPage = useCallback(
     async (autoContinue = false) => {
+      if (!bridge) return;
       setExtractError(null);
       try {
         const extracted = await bridge.extractActivePage((clickedIdx) => {
@@ -1046,48 +1294,104 @@ export function SidePanelApp({
   );
 
   useEffect(() => {
-    void extractCurrentPage(false);
-    const unsub = bridge.onUrlChanged((newUrl) => {
-      // Never overwrite an uploaded PDF/EPUB or URL-loaded lesson on browser tab switches
-      if (
-        sourceRef.current &&
-        (sourceRef.current.type !== 'website' ||
-          (isExtension && sourceRef.current.isRemoteExtract))
-      ) {
-        return;
+    if (bridge) {
+      const chromeStorageApi =
+        isExtension && typeof chrome !== 'undefined'
+          ? (chrome.storage as {
+              local?: {
+                get: (keys: string[]) => Promise<Record<string, unknown>>;
+                remove: (key: string) => Promise<void>;
+              };
+              onChanged?: {
+                addListener: (fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void) => void;
+                removeListener: (fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void) => void;
+              };
+            })
+          : null;
+
+      if (chromeStorageApi?.local) {
+        void chromeStorageApi.local
+          .get(['odee_pending_extract_at'])
+          .then((data) => {
+            const ts = Number(data?.odee_pending_extract_at || 0);
+            const shouldAutoPlay = ts > 0 && Date.now() - ts < 10_000;
+            if (ts > 0) {
+              void chromeStorageApi.local?.remove('odee_pending_extract_at').catch(() => undefined);
+            }
+            void extractCurrentPage(shouldAutoPlay);
+          })
+          .catch(() => {
+            void extractCurrentPage(false);
+          });
+      } else {
+        void extractCurrentPage(false);
       }
-      if (newUrl && newUrl === lastExtractedUrlRef.current) {
-        return;
+
+      const storageListener = (
+        changes: Record<string, { newValue?: unknown }>,
+        area: string
+      ) => {
+        if (area !== 'local' || !changes.odee_pending_extract_at?.newValue) return;
+        void chromeStorageApi?.local?.remove('odee_pending_extract_at').catch(() => undefined);
+        void extractCurrentPage(true);
+      };
+      if (chromeStorageApi?.onChanged) {
+        chromeStorageApi.onChanged.addListener(storageListener);
       }
-      const wasReading = isReadingRef.current;
-      stopReading();
-      if (urlChangeTimerRef.current) {
-        clearTimeout(urlChangeTimerRef.current);
-      }
-      urlChangeTimerRef.current = setTimeout(() => {
-        urlChangeTimerRef.current = null;
-        void extractCurrentPage(wasReading);
-      }, 300);
-    });
-    return () => {
-      if (urlChangeTimerRef.current) {
-        clearTimeout(urlChangeTimerRef.current);
-        urlChangeTimerRef.current = null;
-      }
-      unsub();
-    };
-  }, [bridge, extractCurrentPage, stopReading]);
+
+      const unsub = bridge.onUrlChanged((newUrl) => {
+        // Never overwrite an uploaded PDF/EPUB or URL-loaded lesson on browser tab switches
+        if (
+          sourceRef.current &&
+          (sourceRef.current.type !== 'website' ||
+            (isExtension && sourceRef.current.isRemoteExtract))
+        ) {
+          return;
+        }
+        if (newUrl && newUrl === lastExtractedUrlRef.current) {
+          return;
+        }
+        const wasReading = isReadingRef.current;
+        stopReading();
+        if (urlChangeTimerRef.current) {
+          clearTimeout(urlChangeTimerRef.current);
+        }
+        urlChangeTimerRef.current = setTimeout(() => {
+          urlChangeTimerRef.current = null;
+          void extractCurrentPage(wasReading);
+        }, 300);
+      });
+      return () => {
+        if (urlChangeTimerRef.current) {
+          clearTimeout(urlChangeTimerRef.current);
+          urlChangeTimerRef.current = null;
+        }
+        if (chromeStorageApi?.onChanged) {
+          chromeStorageApi.onChanged.removeListener(storageListener);
+        }
+        unsub();
+      };
+    } else {
+      // Standalone web app mode: default to welcome guide if no source loaded yet
+      setSource((prev) => prev ?? DEFAULT_WELCOME_SOURCE);
+    }
+  }, [bridge, extractCurrentPage, isExtension, stopReading]);
 
   // Priority start: (1) Selection -> (2) Query -> (3) Saved/Stopped position -> (4) Viewport
   const handleSmartPlay = useCallback(
     async (explicitQuery?: string) => {
       const activeSource = sourceRef.current;
       if (!activeSource || activeSource.paragraphs.length === 0) {
-        await extractCurrentPage(true);
+        if (bridge) {
+          await extractCurrentPage(true);
+        } else {
+          setSource(DEFAULT_WELCOME_SOURCE);
+          void startReadingFrom(1, 0);
+        }
         return;
       }
 
-      if (activeSource.type === 'website' && !activeSource.isRemoteExtract) {
+      if (activeSource.type === 'website' && !activeSource.isRemoteExtract && bridge) {
         const selIdx = await bridge.getSelectionStart();
         if (selIdx !== null) {
           setLastCommandLabel(`Starting from selection (#${selIdx})`);
@@ -1132,7 +1436,7 @@ export function SidePanelApp({
         return;
       }
 
-      if (activeSource.type === 'website' && !activeSource.isRemoteExtract) {
+      if (activeSource.type === 'website' && !activeSource.isRemoteExtract && bridge) {
         const vpIdx = await bridge.getViewportStart();
         setLastCommandLabel(`Starting from viewport (#${vpIdx})`);
         void startReadingFrom(vpIdx, 0);
@@ -1184,9 +1488,9 @@ export function SidePanelApp({
           title:
             total > 0
               ? `Paragraph ${currentParaIndex} of ${total}`
-              : source.title || 'Chidera-Odesigo',
-          artist: source.title || 'Chidera-Odesigo',
-          album: 'Chidera-Odesigo',
+              : source.title || 'Odee',
+          artist: source.title || 'Odee',
+          album: 'Odee',
         });
       } catch {
         // ignore metadata errors in restricted environments
@@ -1228,6 +1532,18 @@ export function SidePanelApp({
     setHandler('previoustrack', () => {
       void startReadingFrom(Math.max(1, currentParaRef.current - 1), 0);
     });
+    setHandler('seekbackward', () => {
+      const targetPara = currentParaRef.current;
+      if (currentSentenceRef.current > 0) {
+        void startReadingFrom(targetPara, Math.max(0, currentSentenceRef.current - 1));
+      } else {
+        void startReadingFrom(Math.max(1, targetPara - 1), 0);
+      }
+    });
+    setHandler('seekforward', () => {
+      const count = sourceRef.current?.paragraphs.length || 1;
+      void startReadingFrom(Math.min(count, currentParaRef.current + 1), 0);
+    });
 
     return () => {
       setHandler('play', null);
@@ -1235,6 +1551,8 @@ export function SidePanelApp({
       setHandler('stop', null);
       setHandler('nexttrack', null);
       setHandler('previoustrack', null);
+      setHandler('seekbackward', null);
+      setHandler('seekforward', null);
     };
   }, [
     currentParaIndex,
@@ -1252,10 +1570,11 @@ export function SidePanelApp({
     void startReadingFrom(targetPara, prevSentence);
   }, [startReadingFrom]);
 
-  const handleSaveNote = useCallback(async () => {
+  const handleSaveNote = useCallback(async (targetParagraphIndex?: number) => {
     const activeSource = sourceRef.current;
     if (!activeSource) return;
-    const para = activeSource.paragraphs[currentParaRef.current - 1];
+    const targetIdx = targetParagraphIndex ?? currentParaRef.current;
+    const para = activeSource.paragraphs[targetIdx - 1];
     if (!para) return;
 
     const note: SavedNote = {
@@ -1275,8 +1594,10 @@ export function SidePanelApp({
       void saveNotesList(next);
       return next;
     });
-    setLastCommandLabel(`Saved note for paragraph ${para.index}`);
-  }, []);
+    void pushNoteToCloud(note);
+    setLastCommandLabel(`Saved note from section ${para.index}`);
+    showToast({ message: `Saved note from section ${para.index}`, variant: 'success' });
+  }, [showToast]);
 
   // Expound Mode: shared by both Expound button and voice command
   const triggerExpound = useCallback(
@@ -1293,7 +1614,8 @@ export function SidePanelApp({
         !idx &&
         !isActivelyReadingOrPaused &&
         activeSource.type === 'website' &&
-        !activeSource.isRemoteExtract
+        !activeSource.isRemoteExtract &&
+        bridge
       ) {
         const selectedIdx = await bridge.getSelectionStart();
         if (selectedIdx !== null) {
@@ -1323,11 +1645,13 @@ export function SidePanelApp({
       keepCurrentPositionRef.current = true;
       setCurrentParaIndex(idx);
       onActiveParagraphChange?.(idx);
-      if (activeSource.type === 'website' && !activeSource.isRemoteExtract) {
+      if (activeSource.type === 'website' && !activeSource.isRemoteExtract && bridge) {
         void bridge.highlightParagraph(idx);
       }
 
-      setActiveView('expound');
+      if (!onExplainIntoChat) {
+        setActiveView('expound');
+      }
       setExpoundError(null);
       setLoadingExpoundAnswer(true);
       setAwaitingContinueSync(false);
@@ -1371,6 +1695,14 @@ export function SidePanelApp({
           spokenArticlesSummary: '',
         });
 
+        onExplainIntoChat?.({
+          sourceId: activeSource.id,
+          paragraphIndex: idx,
+          question,
+          answer: expoundData.spokenAnswer,
+          grounded: expoundData.grounded,
+        });
+
         setStatus('answering');
         const spokeRes = await audioController.speakOneShot(
           `${expoundData.spokenAnswer} Shall I continue?`,
@@ -1380,7 +1712,10 @@ export function SidePanelApp({
         );
         if (expoundSessionRef.current === expoundSessionId && spokeRes.completed) {
           setAwaitingContinueSync(true);
-          void addStudyMinutes(0.5).then(setStudyLog);
+          void addStudyMinutes(0.5, {
+            sourceId: activeSource.id,
+            sourceTitle: activeSource.title,
+          }).then(setStudyLog);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1401,8 +1736,67 @@ export function SidePanelApp({
         }
       }
     },
-    [bridge, buildSpeakOptions, cancelPendingExpound, onActiveParagraphChange]
+    [bridge, buildSpeakOptions, cancelPendingExpound, onActiveParagraphChange, onExplainIntoChat]
   );
+
+  // One-tap or voice "I zoned out — recap what I missed" for working professionals
+  const triggerRecapMissed = useCallback(async () => {
+    const activeSource = sourceRef.current;
+    if (!activeSource || activeSource.paragraphs.length === 0) return;
+
+    const idx = Math.max(
+      1,
+      Math.min(activeSource.paragraphs.length, currentParaRef.current || 1)
+    );
+    const startIdx = Math.max(0, idx - 5);
+    const targetPara = activeSource.paragraphs[idx - 1];
+    if (!targetPara) return;
+
+    const question =
+      'I just zoned out while working. Give me a crisp, calm 3-point recap of what I missed across these recent sections so I can jump straight back into listening.';
+
+    setLastCommandLabel('Recap: catching you up');
+    showToast({ message: 'Catching you up on recent sections...', variant: 'info', durationMs: 2400 });
+    await triggerExpound(idx, question);
+    if (startIdx >= 0 && !isReadingRef.current) {
+      setStatus(voiceRef.current.isActive() ? 'listening' : 'paused');
+    }
+  }, [triggerExpound, showToast]);
+
+  // Global keyboard shortcuts when inside the Reader (ignored while typing)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isEditable =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        Boolean(target?.isContentEditable);
+      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!sourceRef.current) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handlePlayOrPause();
+      } else if (e.key === '[') {
+        e.preventDefault();
+        handleRepeat();
+      } else if (e.key === ']') {
+        e.preventDefault();
+        const count = sourceRef.current.paragraphs.length || 1;
+        void startReadingFrom(Math.min(count, currentParaRef.current + 1), 0);
+      } else if (e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        void triggerRecapMissed();
+      } else if (e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        void handleSaveNote();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handlePlayOrPause, handleRepeat, handleSaveNote, startReadingFrom, triggerRecapMissed]);
 
   // Spoken question while paused
   const handleSpokenQuestion = useCallback(
@@ -1518,7 +1912,7 @@ export function SidePanelApp({
       keepCurrentPositionRef.current = true;
       setCurrentParaIndex(idx);
       onActiveParagraphChange?.(idx);
-      if (activeSource.type === 'website' && !activeSource.isRemoteExtract) {
+      if (activeSource.type === 'website' && !activeSource.isRemoteExtract && bridge) {
         void bridge.highlightParagraph(idx);
       }
 
@@ -1580,6 +1974,18 @@ export function SidePanelApp({
           spokenArticlesSummary: '',
         });
 
+        if (mergedArticles.length > 0 && activeSource) {
+          onExplainIntoChat?.({
+            sourceId: activeSource.id,
+            paragraphIndex: idx,
+            answer:
+              res.spokenIntro ||
+              `Here are ${mergedArticles.length} related sources for Section ${idx}.`,
+            articles: mergedArticles,
+            grounded: Boolean(existingSamePara?.grounded || res.grounded),
+          });
+        }
+
         const spokenIntro =
           res.spokenIntro ||
           (mergedArticles.length > 0
@@ -1599,7 +2005,12 @@ export function SidePanelApp({
         );
         if (expoundSessionRef.current === sessionId && spokeRes.completed) {
           setAwaitingContinueSync(true);
-          void addStudyMinutes(0.5).then(setStudyLog);
+          void addStudyMinutes(
+            0.5,
+            activeSource
+              ? { sourceId: activeSource.id, sourceTitle: activeSource.title }
+              : undefined
+          ).then(setStudyLog);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1620,7 +2031,14 @@ export function SidePanelApp({
         }
       }
     },
-    [bridge, buildSpeakOptions, cancelPendingExpound, onActiveParagraphChange, setAwaitingContinueSync]
+    [
+      bridge,
+      buildSpeakOptions,
+      cancelPendingExpound,
+      onActiveParagraphChange,
+      onExplainIntoChat,
+      setAwaitingContinueSync,
+    ]
   );
 
   // Voice or button trigger to generate & speak a summary of the fetched related articles
@@ -1739,7 +2157,11 @@ export function SidePanelApp({
       );
       if (expoundSessionRef.current === sessionId && spokeRes.completed) {
         setAwaitingContinueSync(true);
-        void addStudyMinutes(0.5).then(setStudyLog);
+        const s = sourceRef.current;
+        void addStudyMinutes(
+          0.5,
+          s ? { sourceId: s.id, sourceTitle: s.title } : undefined
+        ).then(setStudyLog);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1760,48 +2182,6 @@ export function SidePanelApp({
       }
     }
   }, [buildSpeakOptions, cancelPendingExpound, setAwaitingContinueSync]);
-
-  // One-sentence Gemini summary toggle for a specific paragraph card
-  const handleToggleParagraphSummary = useCallback(async (para: CourseParagraph) => {
-    const activeSource = sourceRef.current;
-    if (!activeSource) return;
-
-    const summaryKey = `${activeSource.id}::${para.id}::${para.index}`;
-    if (summarizingParagraphs[summaryKey]) return;
-
-    if (paragraphSummaries[summaryKey]) {
-      setExpandedSummaries((prev) => ({
-        ...prev,
-        [summaryKey]: !prev[summaryKey],
-      }));
-      return;
-    }
-
-    setExpandedSummaries((prev) => ({ ...prev, [summaryKey]: true }));
-    setSummaryErrors((prev) => {
-      const next = { ...prev };
-      delete next[summaryKey];
-      return next;
-    });
-    setSummarizingParagraphs((prev) => ({ ...prev, [summaryKey]: true }));
-
-    try {
-      const summary = await summarizeParagraphWithServer(settingsRef.current.serverBaseUrl, {
-        paragraph: para,
-        title: activeSource.title,
-        onRateLimit: (notice) => setRateLimitNotice(notice),
-      });
-      setParagraphSummaries((prev) => ({ ...prev, [summaryKey]: summary }));
-    } catch (err) {
-      setSummaryErrors((prev) => ({
-        ...prev,
-        [summaryKey]:
-          err instanceof Error ? err.message : 'Unable to summarize this paragraph.',
-      }));
-    } finally {
-      setSummarizingParagraphs((prev) => ({ ...prev, [summaryKey]: false }));
-    }
-  }, [paragraphSummaries, summarizingParagraphs]);
 
   // Quiz Me flow
   const startQuiz = useCallback(async () => {
@@ -1906,7 +2286,31 @@ export function SidePanelApp({
           if (quizRes.completed) {
             setAwaitingContinueSync(true);
           }
-          void addStudyMinutes(0.5).then(setStudyLog);
+          const s = sourceRef.current;
+          if (s) {
+            const attempt = {
+              id: `quiz-${Date.now()}`,
+              sourceId: s.id,
+              sourceTitle: s.title,
+              score,
+              total: updated.length,
+              completedAt: Date.now(),
+            };
+            void saveQuizAttempt(attempt);
+            void pushQuizAttemptToCloud(attempt);
+            showToast({
+              message: `Quiz saved: ${score}/${updated.length}`,
+              variant: 'success',
+            });
+          }
+          void addStudyMinutes(
+            0.5,
+            s ? { sourceId: s.id, sourceTitle: s.title } : undefined
+          ).then((nextLog) => {
+            setStudyLog(nextLog);
+            const today = getTodayDateKey();
+            if (nextLog[today]) scheduleStudyDaySync(today, nextLog[today]);
+          });
         }
       } catch (err) {
         setQuizError(err instanceof Error ? err.message : 'Could not check answer.');
@@ -2075,8 +2479,10 @@ export function SidePanelApp({
           setLastCommandLabel(`Opened: ${chosen.title}`);
           if (onNavigateExternal) {
             onNavigateExternal(safeHref);
-          } else {
+          } else if (bridge) {
             bridge.openExternalUrl(safeHref);
+          } else {
+            window.open(safeHref, '_blank', 'noopener,noreferrer');
           }
           break;
         }
@@ -2085,6 +2491,10 @@ export function SidePanelApp({
             cmd.paragraph ? `Voice: Expound #${cmd.paragraph}` : 'Voice: Expound'
           );
           void triggerExpound(cmd.paragraph, cmd.question);
+          break;
+        case 'recap_missed':
+          setLastCommandLabel('Voice: Recap what I missed');
+          void triggerRecapMissed();
           break;
         case 'speak_faster':
           void handleAdjustSpeed(0.05);
@@ -2149,6 +2559,7 @@ export function SidePanelApp({
       submitQuizAnswer,
       triggerExpound,
       triggerFindArticles,
+      triggerRecapMissed,
       triggerSummarizeArticles,
     ]
   );
@@ -2222,6 +2633,9 @@ export function SidePanelApp({
     }
   }, [updateSettings]);
 
+  const startVoiceRecognitionRef = useRef<(() => Promise<void>) | null>(null);
+  startVoiceRecognitionRef.current = startVoiceRecognition;
+
   const requestMicPermissionAndStart = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setMicError('Microphone API is unavailable in this browser.');
@@ -2273,9 +2687,18 @@ export function SidePanelApp({
 
   useEffect(() => {
     return () => {
+      readingSessionRef.current++;
+      isReadingRef.current = false;
       cancelPendingExpound();
       audioController.stop();
       voiceRef.current.stop();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
     };
   }, [cancelPendingExpound]);
 
@@ -2304,6 +2727,8 @@ export function SidePanelApp({
         lastExtractedUrlRef.current = parsed.url;
       }
       setSource(parsed);
+      onSourceLoaded?.(parsed);
+      void saveSourceContent(parsed);
       onActiveParagraphChange?.(null);
       const saved = await getSavedProgress(parsed.id);
       const startAt = saved && saved > 1 && saved <= parsed.paragraphs.length ? saved : 1;
@@ -2311,16 +2736,18 @@ export function SidePanelApp({
       if (saved && saved > 1) {
         lastReadParaRef.current = saved;
       }
+      const urlEntry = {
+        id: parsed.id,
+        title: parsed.title,
+        type: parsed.type,
+        url: parsed.url || normalizedInput,
+        currentParagraph: startAt,
+        totalParagraphs: parsed.paragraphs.length,
+        updatedAt: Date.now(),
+      };
+      void upsertLibraryItem(urlEntry);
       if (startAt < parsed.paragraphs.length) {
-        void upsertUnfinishedCourse({
-          id: parsed.id,
-          title: parsed.title,
-          type: parsed.type,
-          url: parsed.url || normalizedInput,
-          currentParagraph: startAt,
-          totalParagraphs: parsed.paragraphs.length,
-          updatedAt: Date.now(),
-        }).then(setUnfinishedCourses);
+        void upsertUnfinishedCourse(urlEntry).then(setUnfinishedCourses);
       }
       setCurrentParaIndex(startAt);
       currentParaRef.current = startAt;
@@ -2355,35 +2782,27 @@ export function SidePanelApp({
     stopReading();
     cancelPendingExpound();
     try {
-      const lower = file.name.toLowerCase();
-      let parsed: CourseSource;
-      if (lower.endsWith('.pdf')) {
-        parsed = await parsePdfFile(file);
-      } else if (lower.endsWith('.epub')) {
-        parsed = await parseEpubFile(file);
-      } else {
-        throw new Error('Please upload a .pdf or .epub file.');
-      }
-
-      if (parsed.paragraphs.length === 0) {
-        throw new Error('No readable text could be extracted from this file.');
-      }
+      const parsed = await parseUploadedDocument(file);
 
       setSource(parsed);
+      onSourceLoaded?.(parsed);
+      void saveSourceContent(parsed);
       onActiveParagraphChange?.(null);
       const saved = await getSavedProgress(parsed.id);
       const startAt = saved && saved > 1 && saved <= parsed.paragraphs.length ? saved : 1;
       setSavedResumePara(saved && saved > 1 ? saved : null);
+      const fileEntry = {
+        id: parsed.id,
+        title: parsed.title,
+        type: parsed.type,
+        fileName: parsed.fileName,
+        currentParagraph: startAt,
+        totalParagraphs: parsed.paragraphs.length,
+        updatedAt: Date.now(),
+      };
+      void upsertLibraryItem(fileEntry);
       if (startAt < parsed.paragraphs.length) {
-        void upsertUnfinishedCourse({
-          id: parsed.id,
-          title: parsed.title,
-          type: parsed.type,
-          fileName: parsed.fileName,
-          currentParagraph: startAt,
-          totalParagraphs: parsed.paragraphs.length,
-          updatedAt: Date.now(),
-        }).then(setUnfinishedCourses);
+        void upsertUnfinishedCourse(fileEntry).then(setUnfinishedCourses);
       }
       setCurrentParaIndex(startAt);
       currentParaRef.current = startAt;
@@ -2399,6 +2818,66 @@ export function SidePanelApp({
       setFileLoading(false);
     }
   };
+
+  const handleLoadWelcomeSample = useCallback(
+    (autoPlay = false) => {
+      stopReading();
+      cancelPendingExpound();
+      setSource(DEFAULT_WELCOME_SOURCE);
+      onSourceLoaded?.(DEFAULT_WELCOME_SOURCE);
+      setCurrentParaIndex(1);
+      currentParaRef.current = 1;
+      currentSentenceRef.current = 0;
+      nextSentenceOffsetRef.current = 0;
+      keepCurrentPositionRef.current = false;
+      setActiveView('paragraphs');
+      setStatus(voiceRef.current.isActive() ? 'listening' : 'idle');
+      setLastCommandLabel('Loaded Welcome to Odee');
+      if (autoPlay) {
+        void startReadingFrom(1, 0);
+      }
+    },
+    [cancelPendingExpound, onSourceLoaded, startReadingFrom, stopReading]
+  );
+
+  const handleLoadRawText = useCallback(
+    (title: string, rawContent: string, autoPlay = false) => {
+      const trimmed = rawContent.trim();
+      if (!trimmed) return;
+      stopReading();
+      cancelPendingExpound();
+      const newSource = buildPastedTextSource(title, trimmed);
+      setSource(newSource);
+      onSourceLoaded?.(newSource);
+      void saveSourceContent(newSource);
+      const pasteEntry = {
+        id: newSource.id,
+        title: newSource.title,
+        type: 'website' as const,
+        currentParagraph: 1,
+        totalParagraphs: newSource.paragraphs.length,
+        updatedAt: Date.now(),
+        completed: false,
+      };
+      void upsertLibraryItem(pasteEntry);
+      void upsertUnfinishedCourse(pasteEntry).then(setUnfinishedCourses);
+      setCurrentParaIndex(1);
+      currentParaRef.current = 1;
+      currentSentenceRef.current = 0;
+      nextSentenceOffsetRef.current = 0;
+      keepCurrentPositionRef.current = false;
+      setActiveView('paragraphs');
+      setShowPasteTextModal(false);
+      setPasteTextTitle('');
+      setPasteTextContent('');
+      setStatus(voiceRef.current.isActive() ? 'listening' : 'idle');
+      setLastCommandLabel(`Loaded "${newSource.title}"`);
+      if (autoPlay) {
+        void startReadingFrom(1, 0);
+      }
+    },
+    [cancelPendingExpound, onSourceLoaded, startReadingFrom, stopReading]
+  );
 
   const totalParagraphs = source?.paragraphs.length || 0;
   const currentParagraph =
@@ -2434,179 +2913,211 @@ export function SidePanelApp({
     }
   }, [status]);
 
-  if (!authReady) {
+  if (isExtension && !authReady) {
     return (
-      <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[#FFFFFF] text-[#111111] border-l-2 border-[#111111] overflow-y-auto">
-        <div className="px-4 pt-3 pb-1 flex items-center justify-between gap-2 shrink-0">
-          <span className="font-heading text-base font-bold truncate">Welcome to Odee</span>
-          <span className="font-label px-2.5 py-0.5 rounded-full border-2 border-[#111111] bg-[#FFF6A8] text-[#111111]">
-            Loading
-          </span>
+      <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[var(--cr-bg)] text-[var(--cr-ink)] border-l border-[var(--cr-hairline)] overflow-y-auto">
+        <div className="px-4 h-14 border-b border-[var(--cr-hairline)] flex items-center justify-between gap-2 shrink-0">
+          <span className="font-heading text-base font-semibold truncate">Odee</span>
+          <span className="font-label text-xs text-[var(--cr-muted)]">Loading</span>
         </div>
-        <div className="flex-1 flex flex-col items-center justify-center px-4 py-6">
-          <div className="w-full flex flex-col items-center">
-            <div className="relative z-0 flex justify-center shrink-0">
-              <Mascot status="idle" lipSyncRef={lipSyncRef} sentencePulse={0} width={240} />
+        <div className="flex-1 flex flex-col items-center justify-center px-5 py-8 gap-4">
+          <Mascot status="idle" lipSyncRef={lipSyncRef} sentencePulse={0} width={110} />
+          <p className="font-body text-sm text-[var(--cr-muted)]">Checking session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (isExtension && !authUser) {
+    return (
+      <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[var(--cr-bg)] text-[var(--cr-ink)] border-l border-[var(--cr-hairline)] overflow-y-auto">
+        <div className="px-4 h-14 border-b border-[var(--cr-hairline)] flex items-center justify-between gap-2 shrink-0">
+          <span className="font-heading text-base font-semibold truncate">Odee</span>
+        </div>
+
+        <div className="flex-1 flex flex-col items-center justify-center px-5 py-8 gap-5">
+          <Mascot status="idle" lipSyncRef={lipSyncRef} sentencePulse={0} width={110} />
+          <div className="cr-card w-full p-6 space-y-4">
+            <div className="space-y-1.5">
+              <h2 className="font-heading text-lg font-semibold text-[var(--cr-ink)]">
+                Sign in with Google
+              </h2>
+              <p className="font-body text-sm text-[var(--cr-muted)] leading-relaxed">
+                Unlock instant explanations, recaps, quizzes, article links, and cloud voices.
+              </p>
             </div>
-            <div className="relative z-10 -mt-10 w-full">
-              <div className="cr-card p-5 text-center font-body text-sm">Checking session...</div>
-            </div>
+
+            {authError && (
+              <p className="w-full font-body text-xs text-[var(--cr-ink)] bg-[var(--cr-highlight-soft)] px-3 py-2 rounded-xl border border-[var(--cr-hairline)]">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleGoogleSignIn()}
+              disabled={authBusy}
+              className="cr-btn-primary w-full justify-center disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {authBusy ? 'Signing in...' : 'Continue with Google'}
+            </button>
           </div>
         </div>
       </div>
     );
   }
 
-  if (!authUser) {
-    return (
-      <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[#FFFFFF] text-[#111111] border-l-2 border-[#111111] overflow-y-auto">
-        <div className="px-4 pt-3 pb-1 flex items-center justify-between gap-2 shrink-0">
-          <span className="font-heading text-base font-bold truncate">Welcome to Odee</span>
-        </div>
+  const selectedGeminiVoice = GEMINI_VOICE_IDS.has(settings.voice) ? settings.voice : 'Kore';
+  const showFishBadge =
+    !usingDeviceVoice &&
+    (activeCloudSource === 'fish' ||
+      settings.ttsProvider === 'fish' ||
+      (settings.ttsProvider === 'auto' && Boolean(serverHealth?.fishAudioConfigured)));
+  const voiceBadgeText = usingDeviceVoice
+    ? `Device: ${deviceVoiceName}`
+    : showFishBadge
+      ? activeCloudLabel || 'Cloud voice'
+      : selectedGeminiVoice;
+  const shortVoiceLabel = usingDeviceVoice
+    ? deviceVoiceName.split(' ')[0] || 'Device'
+    : showFishBadge
+      ? activeCloudLabel || 'Cloud'
+      : selectedGeminiVoice;
+  const hasNotices =
+    (usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
+    switchingVoice ||
+    Boolean(rateLimitNotice) ||
+    status === 'searching' ||
+    status === 'expounding';
 
-        <div className="flex-1 flex flex-col items-center justify-center px-4 py-6">
-          <div className="w-full flex flex-col items-center">
-            <div className="relative z-0 flex justify-center shrink-0">
-              <Mascot status="idle" lipSyncRef={lipSyncRef} sentencePulse={0} width={250} />
-            </div>
-
-            <div className="relative z-10 -mt-10 w-full">
-              <div className="cr-card p-6 space-y-4">
-                <div className="space-y-2 w-full">
-                  <h2 className="font-heading text-xl font-bold text-[#111111] text-left">
-                    Sign in with Google
-                  </h2>
-                  <p className="font-body text-sm text-[#111111] text-left">
-                    One-click sign-in unlocks AI explanations, comprehension quizzes, course links,
-                    and cloud voices while keeping usage protected.
-                  </p>
-                </div>
-
-                {authError && (
-                  <p className="w-full font-body text-xs text-[#111111] bg-[#FFF6A8] px-3 py-2 rounded-[12px] border-2 border-[#111111] text-left">
-                    {authError}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => void handleGoogleSignIn()}
-                  disabled={authBusy}
-                  className="cr-btn-primary w-full justify-center disabled:opacity-60 disabled:cursor-not-allowed"
-                >
-                  {authBusy ? 'Signing in...' : 'Continue with Google'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const readerTabs: ReadonlyArray<{ id: PanelView; label: string }> = onExplainIntoChat
+    ? [
+        { id: 'paragraphs', label: 'Read' },
+        { id: 'quiz', label: 'Quiz' },
+        { id: 'notes', label: `Notes (${notes.length})` },
+      ]
+    : [
+        { id: 'paragraphs', label: 'Read' },
+        { id: 'expound', label: 'Explain' },
+        { id: 'quiz', label: 'Quiz' },
+        { id: 'notes', label: `Notes (${notes.length})` },
+      ];
 
   return (
-    <div className="flex flex-col h-full w-full max-w-[400px] mx-auto bg-[#FFFFFF] text-[#111111] border-l-2 border-[#111111] overflow-y-auto">
-      {/* Clean Top Utility Header */}
-      <div className="px-4 pt-3 pb-1.5 flex items-center justify-between gap-2 shrink-0 relative z-30">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="font-heading text-base font-bold truncate">
-            {isExtension ? 'Odee' : 'Odee'}
-          </span>
-          <span
-            role={status === 'searching' || status === 'expounding' ? 'status' : undefined}
-            aria-live={status === 'searching' || status === 'expounding' ? 'polite' : undefined}
-            className={`font-label inline-flex items-center gap-1 px-2 py-0.5 rounded-full border-2 border-[#111111] text-[11px] text-[#111111] ${
-              status === 'searching' || status === 'expounding' ? 'bg-[#FFE600]' : 'bg-[#FFF6A8]'
-            }`}
-          >
-            {(status === 'searching' || status === 'expounding') && (
-              <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
-            )}
-            <span>{statusText}</span>
-          </span>
-        </div>
+    <div
+      className={`relative flex flex-col h-full w-full bg-[var(--cr-bg)] text-[var(--cr-ink)] ${
+        isExtension ? 'max-w-[400px] mx-auto border-l border-[var(--cr-hairline)]' : ''
+      }`}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.epub"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleFileUpload(file);
+          e.target.value = '';
+        }}
+      />
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".pdf,.epub"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void handleFileUpload(file);
-            e.target.value = '';
-          }}
-        />
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Source Dropdown */}
-          <div className="relative" data-dropdown-root="true">
+      {/* Single Minimal Sticky Top Bar */}
+      <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 bg-[var(--cr-bg)]/90 backdrop-blur-md border-b border-[var(--cr-hairline)] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          {onBackToHome && (
             <button
               type="button"
               onClick={() => {
-                setShowSourceMenu((v) => !v);
-                setShowToolsMenu(false);
-                setShowSpeedMenu(false);
-                setShowVoiceMenu(false);
+                handleHardStop();
+                onBackToHome();
               }}
-              aria-haspopup="menu"
-              aria-expanded={showSourceMenu}
-              className={`h-8 px-2.5 inline-flex items-center gap-1 rounded-full border-2 border-[#111111] font-label text-[11px] cursor-pointer ${
-                showSourceMenu || showUrlBar ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+              className="w-9 h-9 inline-flex items-center justify-center rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] cursor-pointer transition-colors shrink-0"
+              title="Stop and go back"
+              aria-label="Go back"
+            >
+              <ArrowLeft className="w-[18px] h-[18px]" />
+            </button>
+          )}
+          <div className="min-w-0 flex-1">
+            <h1 className="font-heading text-sm sm:text-[15px] font-semibold text-[var(--cr-ink)] truncate leading-tight">
+              {source ? source.title : isExtension ? 'Odee' : 'Odee Reader'}
+            </h1>
+            <div className="flex items-center gap-1.5 text-[11px] font-body text-[var(--cr-muted)] tabular-nums truncate">
+              <span>
+                {totalParagraphs > 0
+                  ? `Section ${currentParaIndex} of ${totalParagraphs} · ${progressPercent}%`
+                  : statusText}
+              </span>
+              {pauseAtParagraph && (
+                <>
+                  <span aria-hidden="true">&middot;</span>
+                  <span className="text-[var(--cr-ink)] font-medium">
+                    Pause #{pauseAtParagraph}
+                  </span>
+                </>
+              )}
+              {(status === 'searching' || status === 'expounding') && (
+                <Loader2 className="w-3 h-3 animate-spin text-[var(--cr-ink)] shrink-0" aria-hidden="true" />
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {status === 'reading' && (
+            <button
+              type="button"
+              onClick={handleHardStop}
+              title="Stop reading"
+              aria-label="Stop reading"
+              className="h-8 px-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--cr-ink)] text-[var(--cr-surface)] hover:opacity-90 font-label text-xs cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Square className="w-3 h-3 fill-current shrink-0" />
+              <span>Stop</span>
+            </button>
+          )}
+
+          {savedResumePara && savedResumePara !== currentParaIndex && (
+            <button
+              type="button"
+              onClick={() => void startReadingFrom(savedResumePara, 0)}
+              className="hidden sm:inline-flex h-8 px-3 items-center rounded-full bg-[var(--cr-wash)] hover:bg-[var(--cr-ink)] hover:text-[var(--cr-surface)] text-[var(--cr-ink)] font-label text-xs cursor-pointer transition-colors shrink-0"
+            >
+              Resume #{savedResumePara}
+            </button>
+          )}
+
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              title="Search reads, notes, and chats (⌘K)"
+              aria-label="Search Odee"
+              className="w-9 h-9 inline-flex items-center justify-center rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] cursor-pointer transition-colors shrink-0"
+            >
+              <Search className="w-[18px] h-[18px]" />
+            </button>
+          )}
+
+          {onToggleAssistant && (
+            <button
+              type="button"
+              onClick={onToggleAssistant}
+              title={assistantOpen ? 'Hide Ask Odee' : 'Ask Odee'}
+              aria-label={assistantOpen ? 'Hide Ask Odee' : 'Ask Odee'}
+              aria-pressed={assistantOpen}
+              className={`h-8 px-3 inline-flex items-center gap-1.5 rounded-full font-label text-xs cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                assistantOpen
+                  ? 'bg-[var(--cr-ink)] text-[var(--cr-surface)]'
+                  : 'bg-[var(--cr-wash)] text-[var(--cr-ink)] hover:bg-[var(--cr-highlight-soft)]'
               }`}
             >
-              <Plus className="w-3.5 h-3.5 shrink-0" />
-              <span>Source</span>
-              <ChevronDown className="w-3 h-3 shrink-0" />
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span className={isExtension ? 'hidden' : 'inline'}>Ask Odee</span>
             </button>
+          )}
 
-            {showSourceMenu && (
-              <div
-                role="menu"
-                className="absolute right-0 mt-1.5 w-52 cr-card p-1.5 z-40 space-y-1"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setShowSourceMenu(false);
-                    void extractCurrentPage(false);
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
-                >
-                  <Globe className="w-4 h-4 shrink-0" />
-                  <span>Extract active page</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setShowSourceMenu(false);
-                    setShowUrlBar((v) => !v);
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
-                >
-                  <Link2 className="w-4 h-4 shrink-0" />
-                  <span>Load course URL</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={fileLoading}
-                  onClick={() => {
-                    setShowSourceMenu(false);
-                    fileInputRef.current?.click();
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer disabled:opacity-60"
-                >
-                  <Upload className="w-4 h-4 shrink-0" />
-                  <span>{fileLoading ? 'Reading file...' : 'Upload PDF / EPUB'}</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Tools Dropdown (Pomodoro, Calendar, Diagnostics) */}
+          {/* Unified Overflow Menu (Add, Timer, Activity, Audio Check, Settings) */}
           <div className="relative" data-dropdown-root="true">
             <button
               type="button"
@@ -2618,34 +3129,83 @@ export function SidePanelApp({
               }}
               aria-haspopup="menu"
               aria-expanded={showToolsMenu}
-              title="Study tools"
-              className={`h-8 px-2.5 inline-flex items-center gap-1 rounded-full border-2 border-[#111111] font-label text-[11px] cursor-pointer ${
-                pomodoroRunning || pomodoroCompleted || showToolsMenu || showPomodoro
-                  ? 'bg-[#FFE600]'
-                  : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
+              title="More options"
+              aria-label="More options"
+              className={`w-9 h-9 inline-flex items-center justify-center rounded-full cursor-pointer transition-colors shrink-0 ${
+                pomodoroRunning || pomodoroCompleted || showToolsMenu
+                  ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)]'
+                  : 'text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
               }`}
             >
-              {pomodoroRunning || pomodoroCompleted ? (
-                <>
-                  <Timer className="w-3.5 h-3.5 shrink-0" />
-                  <span className="tabular-nums">
-                    {pomodoroCompleted ? 'Done' : formatTimerSeconds(pomodoroSecondsLeft)}
-                  </span>
-                </>
+              {pomodoroRunning ? (
+                <span className="font-label text-[11px] tabular-nums font-semibold">
+                  {formatTimerSeconds(pomodoroSecondsLeft)}
+                </span>
               ) : (
-                <>
-                  <Wrench className="w-3.5 h-3.5 shrink-0" />
-                  <span>Tools</span>
-                </>
+                <MoreHorizontal className="w-[18px] h-[18px]" />
               )}
-              <ChevronDown className="w-3 h-3 shrink-0" />
             </button>
 
             {showToolsMenu && (
               <div
                 role="menu"
-                className="absolute right-0 mt-1.5 w-52 cr-card p-1.5 z-40 space-y-1"
+                className="absolute right-0 mt-2 w-60 rounded-2xl border border-[var(--cr-hairline)] bg-[var(--cr-surface)] p-1.5 z-50 space-y-0.5"
+                style={{ boxShadow: 'var(--cr-shadow-modal)' }}
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={fileLoading}
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full h-9 flex items-center gap-2.5 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer disabled:opacity-60"
+                >
+                  <Upload className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                  <span>{fileLoading ? 'Reading file...' : 'Upload PDF / EPUB'}</span>
+                </button>
+                {bridge && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      void extractCurrentPage(false);
+                    }}
+                    className="w-full h-9 flex items-center gap-2.5 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
+                  >
+                    <Globe className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                    <span>Extract active page</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    setShowUrlBar((v) => !v);
+                  }}
+                  className="w-full h-9 flex items-center gap-2.5 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                  <span>Add article link</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    setShowPasteTextModal(true);
+                  }}
+                  className="w-full h-9 flex items-center gap-2.5 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
+                >
+                  <FileText className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                  <span>Paste text</span>
+                </button>
+
+                <div className="my-1 border-t border-[var(--cr-hairline)]" />
+
                 <button
                   type="button"
                   role="menuitem"
@@ -2653,14 +3213,14 @@ export function SidePanelApp({
                     setShowToolsMenu(false);
                     setShowPomodoro((v) => !v);
                   }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                  className="w-full h-9 flex items-center justify-between gap-2 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-2.5">
-                    <Timer className="w-4 h-4 shrink-0" />
+                    <Timer className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
                     <span>Focus timer</span>
                   </span>
                   {(pomodoroRunning || pomodoroCompleted) && (
-                    <span className="font-heading text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-full bg-[#FFE600] border border-[#111111]">
+                    <span className="font-label text-[11px] tabular-nums text-[var(--cr-muted)]">
                       {pomodoroCompleted ? 'Done' : formatTimerSeconds(pomodoroSecondsLeft)}
                     </span>
                   )}
@@ -2670,15 +3230,21 @@ export function SidePanelApp({
                   role="menuitem"
                   onClick={() => {
                     setShowToolsMenu(false);
-                    setActiveView(activeView === 'calendar' ? 'paragraphs' : 'calendar');
+                    if (onOpenNotebook) {
+                      onOpenNotebook('activity');
+                    } else {
+                      setActiveView(activeView === 'calendar' ? 'paragraphs' : 'calendar');
+                    }
                   }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                  className="w-full h-9 flex items-center justify-between gap-2 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-2.5">
-                    <Calendar className="w-4 h-4 shrink-0" />
-                    <span>Study calendar</span>
+                    <Calendar className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                    <span>Activity &amp; calendar</span>
                   </span>
-                  {activeView === 'calendar' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                  {!onOpenNotebook && activeView === 'calendar' && (
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -2687,112 +3253,94 @@ export function SidePanelApp({
                     setShowToolsMenu(false);
                     setShowDiagnostics((v) => !v);
                   }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] hover:bg-[#FFF6A8] text-left font-body text-xs font-semibold text-[#111111] cursor-pointer"
+                  className="w-full h-9 flex items-center justify-between gap-2 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-2.5">
-                    <FileText className="w-4 h-4 shrink-0" />
-                    <span>Diagnostics log</span>
+                    <Volume2 className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                    <span>Audio check</span>
                   </span>
-                  <span className="font-heading text-[11px] tabular-nums">
+                  <span className="font-label text-[11px] tabular-nums text-[var(--cr-muted)]">
                     {debugEntries.length}
                   </span>
+                </button>
+
+                <div className="my-1 border-t border-[var(--cr-hairline)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowToolsMenu(false);
+                    if (onOpenSettings) {
+                      onOpenSettings();
+                    } else {
+                      setShowSettings((v) => !v);
+                    }
+                  }}
+                  className="w-full h-9 flex items-center gap-2.5 px-3 rounded-xl hover:bg-[var(--cr-wash)] text-left font-body text-xs font-medium text-[var(--cr-ink)] cursor-pointer"
+                >
+                  <Settings2 className="w-4 h-4 shrink-0 text-[var(--cr-ink-secondary)]" />
+                  <span>Voice &amp; settings</span>
                 </button>
               </div>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowSettings((v) => !v);
-              setShowSourceMenu(false);
-              setShowToolsMenu(false);
-              setShowSpeedMenu(false);
-              setShowVoiceMenu(false);
-            }}
-            title="Voice and playback settings"
-            aria-label="Voice and playback settings"
-            aria-expanded={showSettings}
-            className={`w-8 h-8 inline-flex items-center justify-center rounded-full border-2 border-[#111111] cursor-pointer ${
-              showSettings ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-            }`}
-          >
-            <Settings2 className="w-3.5 h-3.5 text-[#111111]" />
-          </button>
         </div>
-      </div>
+      </header>
 
-      {/* Contextual Notices & Progress Indicator (only shown when active) */}
-      {(() => {
-        const selectedGeminiVoice = GEMINI_VOICE_IDS.has(settings.voice)
-          ? settings.voice
-          : 'Kore';
-        const showFishBadge =
-          !usingDeviceVoice &&
-          (activeCloudSource === 'fish' ||
-            settings.ttsProvider === 'fish' ||
-            (settings.ttsProvider === 'auto' && Boolean(serverHealth?.fishAudioConfigured)));
-        const voiceBadgeText = usingDeviceVoice
-          ? `Device: ${deviceVoiceName}`
-          : showFishBadge
-            ? activeCloudLabel || 'Fish Audio'
-            : selectedGeminiVoice;
-        const hasNotices =
-          (usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
-          switchingVoice ||
-          Boolean(rateLimitNotice) ||
-          status === 'searching' ||
-          status === 'expounding';
-        return (
-          <>
-            {hasNotices && (
-              <div className="mx-4 mt-1.5 space-y-1.5">
-                {((usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
-                  switchingVoice ||
-                  rateLimitNotice) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser' && (
-                      <span className="font-body text-xs text-[#111111] px-2.5 py-1 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] break-words">
-                        {geminiTtsError}
-                      </span>
-                    )}
-
-                    {switchingVoice && (
-                      <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFF6A8] text-[#111111]">
-                        Switching voice
-                      </span>
-                    )}
-
-                    {rateLimitNotice && (
-                      <span className="font-label px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFE600] text-[#111111]">
-                        {rateLimitNotice}
-                      </span>
-                    )}
-                  </div>
-                )}
+      {/* Scrollable Reading Canvas (owns ~85% of viewport!) */}
+      <div className="flex-1 overflow-y-auto">
+        <div
+          className={`w-full mx-auto pt-4 sm:pt-6 pb-40 space-y-5 ${
+            isExtension ? 'px-4' : 'max-w-[740px] px-5 sm:px-8'
+          }`}
+        >
+          {/* Contextual Notices (only visible when active) */}
+          {hasNotices && (
+            <div className="space-y-2">
+              {((usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser') ||
+                switchingVoice ||
+                rateLimitNotice) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {usingDeviceVoice && geminiTtsError && settings.ttsProvider !== 'browser' && (
+                    <span className="font-body text-xs text-[var(--cr-ink-secondary)] px-3 py-1.5 rounded-xl bg-[var(--cr-wash)] break-words">
+                      {geminiTtsError}
+                    </span>
+                  )}
+                  {switchingVoice && (
+                    <span className="font-label text-xs px-3 py-1 rounded-full bg-[var(--cr-wash)] text-[var(--cr-ink)]">
+                      Switching voice...
+                    </span>
+                  )}
+                  {rateLimitNotice && (
+                    <span className="font-label text-xs px-3 py-1 rounded-full bg-[var(--cr-highlight-soft)] text-[var(--cr-ink)]">
+                      {rateLimitNotice}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {(status === 'searching' || status === 'expounding') && (
                 <div
                   role="status"
                   aria-live="polite"
                   aria-busy="true"
-                  className="px-3 py-2 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] space-y-1.5"
+                  className="px-3.5 py-2.5 rounded-xl bg-[var(--cr-wash)] space-y-1.5"
                 >
-                  <div className="flex items-center justify-between gap-2 text-xs text-[#111111]">
+                  <div className="flex items-center justify-between gap-2 text-xs text-[var(--cr-ink)]">
                     <span className="font-label inline-flex items-center gap-1.5">
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
                       {status === 'searching'
-                        ? 'Searching course & generating...'
-                        : 'Searching web & expounding...'}
+                        ? 'Searching sections...'
+                        : 'Searching web & explaining...'}
                     </span>
-                    <span className="font-body text-[11px] font-semibold">Gemini</span>
                   </div>
                   <div
                     role="progressbar"
                     aria-label={
                       status === 'searching'
-                        ? 'Searching and processing with Gemini'
-                        : 'Expounding and grounding with Gemini'
+                        ? 'Searching sections'
+                        : 'Generating explanation'
                     }
                     className="cr-progress-track"
                   >
@@ -2800,566 +3348,198 @@ export function SidePanelApp({
                   </div>
                 </div>
               )}
-              </div>
-            )}
-
-            {showPomodoro && (
-              <PomodoroDrawer
-                durationMinutes={pomodoroDurationMin}
-                secondsLeft={pomodoroSecondsLeft}
-                running={pomodoroRunning}
-                completed={pomodoroCompleted}
-                onSelectDuration={handlePomodoroSelectDuration}
-                onToggleRun={handlePomodoroToggle}
-                onReset={handlePomodoroReset}
-                onTestChime={() => playPomodoroChime(clampVolume(settingsRef.current.volume))}
-                onDismissComplete={() => setPomodoroCompleted(false)}
-              />
-            )}
-
-            {showUrlBar && (
-              <div className="mx-4 mt-2 p-3.5 cr-card-soft space-y-2">
-                <span className="font-label block text-[#111111]">Open Course URL</span>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleLoadCourseUrl(courseUrlInput);
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    inputMode="url"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    aria-label="Course URL"
-                    value={courseUrlInput}
-                    onChange={(e) => setCourseUrlInput(e.target.value)}
-                    placeholder="Paste course URL (https://...)"
-                    className="flex-1 min-w-0 min-h-[44px] px-3.5 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111] focus:outline-none focus:bg-[#FFF6A8]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={urlLoading}
-                    className="cr-btn-primary !min-h-[44px] !px-4 shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
-                  >
-                    {urlLoading ? 'Loading...' : 'Open'}
-                  </button>
-                </form>
-                {urlError && (
-                  <p className="font-body text-xs text-[#111111] bg-[#FFFFFF] px-3 py-2 rounded-[12px] border-2 border-[#111111]">
-                    {urlError}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* Settings Drawer */}
-            {showSettings && (
-              <div className="mx-4 mt-2 p-4 cr-card-soft space-y-3 text-sm">
-                <div className="flex items-center justify-between gap-2 border-b border-[#111111]/15 pb-2">
-                  <span className="font-heading font-bold">Voice, Speed & Volume</span>
-                  <span className="font-label truncate">{voiceBadgeText}</span>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 py-1 border-b border-[#111111]/15 pb-2.5">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {settings.darkMode ? (
-                      <Moon className="w-4 h-4 text-[#111111] shrink-0" />
-                    ) : (
-                      <Sun className="w-4 h-4 text-[#111111] shrink-0" />
-                    )}
-                    <div className="min-w-0">
-                      <span className="font-label block">Dark mode</span>
-                      <span className="font-body text-xs text-[#111111] block">
-                        {settings.darkMode ? 'Dark palette active' : 'Light palette active'}
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={settings.darkMode}
-                    aria-label="Dark mode"
-                    onClick={() => updateSettings({ darkMode: !settings.darkMode })}
-                    className={`relative inline-flex items-center w-12 h-7 rounded-full border-2 border-[#111111] transition-colors cursor-pointer shrink-0 ${
-                      settings.darkMode ? 'bg-[#FFE600]' : 'bg-[#FFFFFF]'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block w-4 h-4 rounded-full border-2 border-[#111111] bg-[#FFFFFF] transition-transform ${
-                        settings.darkMode ? 'translate-x-6' : 'translate-x-1'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="font-label">Speed · {settings.speed.toFixed(2)}x</span>
-                  <input
-                    type="range"
-                    aria-label="Speed"
-                    min="0.85"
-                    max="1.15"
-                    step="0.05"
-                    value={settings.speed}
-                    onChange={(e) => updateSettings({ speed: Number(e.target.value) })}
-                    className="w-full accent-[#111111]"
-                  />
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="font-label">
-                    Volume · {Math.round(clampVolume(settings.volume) * 100)}%
-                  </span>
-                  <input
-                    type="range"
-                    aria-label="Volume"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    value={clampVolume(settings.volume)}
-                    onChange={(e) => updateSettings({ volume: Number(e.target.value) })}
-                    className="w-full accent-[#111111]"
-                  />
-                </label>
-
-                <div className="space-y-1.5">
-                  <span className="font-label block">Gemini Voice</span>
-                  <div className="flex items-center gap-2">
-                    <select
-                      aria-label="Gemini voice"
-                      value={selectedGeminiVoice}
-                      onChange={(e) => handleVoiceChange(e.target.value)}
-                      className="flex-1 min-w-0 px-3 py-2 bg-[#FFFFFF] border-2 border-[#111111] rounded-full text-xs font-body"
-                    >
-                      {GEMINI_VOICES.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => void handlePreviewVoice('gemini')}
-                      disabled={previewingVoice}
-                      className="font-label px-3.5 py-2 rounded-full border-2 border-[#111111] bg-[#FFE600] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                    >
-                      {previewingVoice ? 'Speaking...' : 'Preview'}
-                    </button>
-                  </div>
-                  {previewSourceNotice && (
-                    <p className="font-body text-xs text-[#111111] bg-[#FFFFFF] px-3 py-1.5 rounded-[12px] border-2 border-[#111111] break-words">
-                      {previewSourceNotice}
-                    </p>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 gap-2">
-                  <label className="space-y-1">
-                    <span className="font-label block">TTS Engine</span>
-                    <select
-                      value={settings.ttsProvider}
-                      onChange={(e) => {
-                        const val = e.target.value as ReaderSettings['ttsProvider'];
-                        audioController.clearPreloaded();
-                        setPreviewSourceNotice(null);
-                        updateSettings({ ttsProvider: val });
-                        if (val === 'browser') {
-                          setUsingDeviceVoice(true);
-                          setDeviceVoiceName(
-                            resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
-                          );
-                          setGeminiTtsError(null);
-                        } else if (
-                          val === 'fish' &&
-                          serverHealth &&
-                          !serverHealth.fishAudioConfigured
-                        ) {
-                          setUsingDeviceVoice(true);
-                          setDeviceVoiceName(
-                            resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
-                          );
-                          setGeminiTtsError(
-                            'FISH_AUDIO_API_KEY is not configured — using free device voice.'
-                          );
-                        } else if (
-                          val === 'gemini' &&
-                          serverHealth &&
-                          !serverHealth.geminiConfigured
-                        ) {
-                          setUsingDeviceVoice(true);
-                          setDeviceVoiceName(
-                            resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
-                          );
-                          setGeminiTtsError(
-                            'GEMINI_API_KEY is not configured — using free device voice.'
-                          );
-                        } else if (
-                          serverHealth?.fishAudioConfigured ||
-                          serverHealth?.geminiConfigured
-                        ) {
-                          const useFish =
-                            val === 'fish' ||
-                            (val === 'auto' && Boolean(serverHealth?.fishAudioConfigured));
-                          setUsingDeviceVoice(false);
-                          setActiveCloudSource(useFish ? 'fish' : 'gemini');
-                          setActiveCloudLabel(
-                            useFish ? 'Fish Audio' : settingsRef.current.voice
-                          );
-                          setGeminiTtsError(null);
-                        } else if (serverHealth) {
-                          setUsingDeviceVoice(true);
-                          setDeviceVoiceName(
-                            resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
-                          );
-                          setGeminiTtsError(
-                            'Voice API key is not configured — using free device voice.'
-                          );
-                        }
-                      }}
-                      className="w-full px-3 py-2 bg-[#FFFFFF] border-2 border-[#111111] rounded-full text-xs font-body"
-                    >
-                      <option value="auto">Auto (Fish / Gemini → Free voice fallback)</option>
-                      <option value="fish">Fish Audio (Consistent · Free fallback)</option>
-                      <option value="gemini">Gemini voice (Free fallback)</option>
-                      <option value="browser">Free device voice (Always free · Offline)</option>
-                    </select>
-                  </label>
-
-                  {(settings.ttsProvider === 'fish' ||
-                    (settings.ttsProvider === 'auto' && serverHealth?.fishAudioConfigured)) && (
-                    <div className="space-y-1">
-                      <span className="font-label block">
-                        Fish Audio Voice ID (Optional)
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          aria-label="Fish Audio voice ID"
-                          value={settings.fishVoiceId}
-                          onChange={(e) => updateSettings({ fishVoiceId: e.target.value })}
-                          placeholder="Leave blank for server default voice"
-                          className="flex-1 min-w-0 px-3 py-2 bg-[#FFFFFF] border-2 border-[#111111] rounded-full text-xs font-body"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handlePreviewVoice('fish')}
-                          disabled={previewingVoice}
-                          className="font-label px-3.5 py-2 rounded-full border-2 border-[#111111] bg-[#FFE600] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                        >
-                          {previewingVoice ? 'Speaking...' : 'Test'}
-                        </button>
-                      </div>
-                      <p className="font-body text-xs text-[#111111]">
-                        If the 90-day Fish Audio key expires or runs out of credits, playback switches smoothly to your free backup voice below.
-                      </p>
-                    </div>
-                  )}
-
-                  {rankedBrowserVoices.length > 0 && (
-                    <div className="space-y-1">
-                      <span className="font-label block">Free Device Voice (Fallback / Offline)</span>
-                      <div className="flex items-center gap-2">
-                        <select
-                          aria-label="Free device voice"
-                          value={settings.deviceVoice || 'auto'}
-                          onChange={(e) => handleDeviceVoiceChange(e.target.value)}
-                          className="flex-1 min-w-0 px-3 py-2 bg-[#FFFFFF] border-2 border-[#111111] rounded-full text-xs font-body"
-                        >
-                          <option value="auto">
-                            Auto · Best free ({rankedBrowserVoices[0]?.voice.name || 'System default'})
-                          </option>
-                          {rankedBrowserVoices.map((rv, idx) => (
-                            <option
-                              key={`${rv.voice.voiceURI}::${rv.voice.name}::${rv.voice.lang}::${idx}`}
-                              value={rv.voice.name}
-                            >
-                              {rv.voice.name} ({rv.tierLabel} · {rv.voice.lang})
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => void handlePreviewVoice('device')}
-                          disabled={previewingVoice}
-                          className="font-label px-3.5 py-2 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                        >
-                          {previewingVoice ? 'Speaking...' : 'Test'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-          <label className="flex items-center gap-2 font-body text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.useAiCleaning}
-              onChange={(e) => updateSettings({ useAiCleaning: e.target.checked })}
-              className="w-4 h-4 accent-[#111111]"
-            />
-            Clean symbols and abbreviations with Gemini
-          </label>
-
-          {isExtension && (
-            <div className="space-y-1">
-              <span className="font-label block">Vercel / Backend Server URL</span>
-              <div className="flex items-center gap-2">
-                <input
-                  type="url"
-                  aria-label="Vercel or Backend Server URL"
-                  value={settings.serverBaseUrl}
-                  placeholder="https://your-app.vercel.app"
-                  onChange={(e) => {
-                    const nextUrl = e.target.value;
-                    updateSettings({ serverBaseUrl: nextUrl });
-                    const trimmed = nextUrl.trim();
-                    if (!trimmed) return;
-                    try {
-                      const parsed = new URL(trimmed);
-                      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-                        void fetchServerHealth(trimmed)
-                          .then((health) => setServerHealth(health))
-                          .catch(() => setServerHealth(null));
-                      }
-                    } catch {
-                      // Wait until a valid http(s) URL is entered
-                    }
-                  }}
-                  className="flex-1 min-w-0 px-3 py-1.5 bg-[#FFFFFF] border-2 border-[#111111] rounded-full text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    void fetchServerHealth(settingsRef.current.serverBaseUrl)
-                      .then((health) => {
-                        setServerHealth(health);
-                        setGeminiTtsError(null);
-                      })
-                      .catch(() => setServerHealth(null));
-                  }}
-                  className="font-label px-3 py-1.5 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                >
-                  Check
-                </button>
-              </div>
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#111111]/15">
-            <div className="min-w-0">
-              <span className="font-label block">Signed in as</span>
-              <span className="font-body text-xs text-[#111111] truncate block">
-                {authUser.displayName || authUser.email || 'Google Account'}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="font-label px-3 py-1.5 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Sign out
-            </button>
-          </div>
+          {/* Optional Inline Drawers triggered from ⋯ Menu */}
+          {showPomodoro && (
+            <PomodoroDrawer
+              durationMinutes={pomodoroDurationMin}
+              secondsLeft={pomodoroSecondsLeft}
+              running={pomodoroRunning}
+              completed={pomodoroCompleted}
+              onSelectDuration={handlePomodoroSelectDuration}
+              onToggleRun={handlePomodoroToggle}
+              onReset={handlePomodoroReset}
+              onTestChime={() => playPomodoroChime(clampVolume(settingsRef.current.volume))}
+              onDismissComplete={() => setPomodoroCompleted(false)}
+            />
+          )}
 
-          <div className="flex items-center gap-2 text-xs pt-1">
-            <Headphones className="w-4 h-4 shrink-0" />
-            <span>Use headphones so voice commands do not hear playback.</span>
-          </div>
-        </div>
-      )}
-          </>
-        );
-      })()}
-
-      {/* TOP HALF: Large Mascot (~260px wide) sitting behind the white text card */}
-      <div className="relative z-0 flex justify-center pt-2 px-4 shrink-0">
-        <Mascot
-          status={status}
-          lipSyncRef={lipSyncRef}
-          sentencePulse={sentencePulse}
-          width={260}
-          expoundActive={activeView === 'expound'}
-          quizCompleted={quizCompleted && activeView === 'quiz'}
-        />
-      </div>
-
-      {/* BOTTOM HALF: Focused ElevenLabs-style Audio Card overlapping the lower mascot body */}
-      <div className="relative z-10 -mt-10 px-4 pb-4 space-y-4">
-        <div className="cr-card p-4 space-y-3.5">
-          {/* Card Header: Course Title & Bold Paragraph Counter */}
-          <div className="flex items-end justify-between gap-3">
-            <div className="min-w-0">
-              <div className="font-label text-[#111111] truncate">
-                {source ? source.title : 'Odee'}
-              </div>
-              <div className="flex items-baseline gap-2 mt-0.5">
-                <span className="font-heading text-3xl font-bold tabular-nums leading-none">
-                  {totalParagraphs > 0 ? String(currentParaIndex).padStart(2, '0') : '00'}
+          {showUrlBar && (
+            <div className="cr-card p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-label text-xs text-[var(--cr-ink-secondary)]">
+                  Add article link
                 </span>
-                <span className="font-heading text-base font-bold tabular-nums text-[#111111]">
-                  / {String(totalParagraphs).padStart(2, '0')}
-                </span>
-                {pauseAtParagraph && (
-                  <span className="font-label bg-[#FFF6A8] border-2 border-[#111111] rounded-full px-2 py-0.5">
-                    Stop @{pauseAtParagraph}
-                  </span>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowUrlBar(false)}
+                  className="p-1 rounded-full hover:bg-[var(--cr-wash)] text-[var(--cr-muted)] cursor-pointer"
+                  aria-label="Close link bar"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-            </div>
-
-            {savedResumePara && savedResumePara !== currentParaIndex && (
-              <button
-                type="button"
-                onClick={() => void startReadingFrom(savedResumePara, 0)}
-                className="font-label px-3 py-1.5 rounded-full border-2 border-[#111111] bg-[#FFF6A8] hover:bg-[#FFE600] cursor-pointer shrink-0"
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleLoadCourseUrl(courseUrlInput);
+                }}
+                className="flex items-center gap-2"
               >
-                Resume #{savedResumePara}
-              </button>
-            )}
-          </div>
-
-          {/* 12px High Progress Scrubber */}
-          <div className="relative pt-3">
-            <div
-              className="absolute top-0 -translate-x-1/2 transition-all duration-150"
-              style={{ left: `${Math.min(98, Math.max(2, progressPercent))}%` }}
-              aria-hidden="true"
-            >
-              <svg width="12" height="9" viewBox="0 0 12 9">
-                <path d="M 6 9 L 0 0 L 12 0 Z" fill="var(--cr-black)" />
-              </svg>
-            </div>
-            <div className="w-full h-[12px] rounded-full border-2 border-[#111111] bg-[#FFFFFF] overflow-hidden">
-              <div
-                className="h-full bg-[#FFE600] transition-all duration-150"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
-          </div>
-
-          {/* Focused Active Caption (2-line compact preview, full text remains in Paragraphs & course page) */}
-          <div className="px-3.5 py-2.5 rounded-[16px] bg-[#FFF6A8] border-2 border-[#111111]">
-            {currentParagraph ? (
-              currentSentenceText && status === 'reading' ? (
-                <p className="font-body text-sm font-semibold text-[#111111] line-clamp-3">
-                  “{currentSentenceText}”
+                <input
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  aria-label="Article URL"
+                  value={courseUrlInput}
+                  onChange={(e) => setCourseUrlInput(e.target.value)}
+                  placeholder="https://..."
+                  className="cr-input flex-1 min-w-0 text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={urlLoading}
+                  className="cr-btn-primary !min-h-[40px] !px-4 text-xs shrink-0 disabled:opacity-60"
+                >
+                  {urlLoading ? 'Loading...' : 'Open'}
+                </button>
+              </form>
+              {urlError && (
+                <p className="font-body text-xs text-[var(--cr-ink)] bg-[var(--cr-highlight-soft)] px-3 py-2 rounded-xl">
+                  {urlError}
                 </p>
-              ) : (
-                <p className="font-body text-sm text-[#111111] line-clamp-2">
-                  {currentParagraph.rawText}
-                </p>
-              )
-            ) : (
-              <p className="font-body text-sm text-[#111111]">
-                {extractError || 'Use + Source above to load a page, URL, or PDF/EPUB.'}
-              </p>
-            )}
-          </div>
+              )}
+            </div>
+          )}
 
-          {/* Primary Transport & Voice Controls */}
-          <div className="space-y-2">
-            <div className="grid grid-cols-[auto_1fr_auto] gap-2">
-              <button
-                type="button"
-                onClick={() => void startReadingFrom(Math.max(1, currentParaIndex - 1), 0)}
-                title="Previous paragraph"
-                aria-label="Previous paragraph"
-                className="cr-btn-secondary !px-3.5"
-              >
-                <SkipBack className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePlayOrPause}
-                className="cr-btn-primary w-full"
-              >
-                {status === 'reading' ? (
-                  <>
-                    <Pause className="w-4 h-4" />
-                    Pause
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4" />
-                    {status === 'paused' ? 'Continue' : 'Play'}
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  void startReadingFrom(
-                    Math.min(totalParagraphs || 1, currentParaIndex + 1),
-                    0
-                  )
+          {showSettings && (
+            <ReaderSettingsDrawer
+              settings={settings}
+              voiceBadgeText={voiceBadgeText}
+              selectedGeminiVoice={selectedGeminiVoice}
+              geminiVoices={GEMINI_VOICES}
+              previewingVoice={previewingVoice}
+              previewSourceNotice={previewSourceNotice}
+              serverHealth={serverHealth}
+              rankedBrowserVoices={rankedBrowserVoices}
+              isExtension={isExtension}
+              authUser={authUser}
+              authBusy={authBusy}
+              updateSettings={updateSettings}
+              onVoiceChange={handleVoiceChange}
+              onDeviceVoiceChange={handleDeviceVoiceChange}
+              onPreviewVoice={(kind) => void handlePreviewVoice(kind)}
+              onClearPreviewNotice={() => setPreviewSourceNotice(null)}
+              onProviderSideEffects={(val, health) => {
+                if (val === 'browser') {
+                  setUsingDeviceVoice(true);
+                  setDeviceVoiceName(
+                    resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
+                  );
+                  setGeminiTtsError(null);
+                } else if (val === 'fish' && health && !health.fishAudioConfigured) {
+                  setUsingDeviceVoice(true);
+                  setDeviceVoiceName(
+                    resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
+                  );
+                  setGeminiTtsError(
+                    'Cloud voice is unavailable right now — using your device voice.'
+                  );
+                } else if (val === 'gemini' && health && !health.geminiConfigured) {
+                  setUsingDeviceVoice(true);
+                  setDeviceVoiceName(
+                    resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
+                  );
+                  setGeminiTtsError(
+                    'Cloud voice is unavailable right now — using your device voice.'
+                  );
+                } else if (health?.fishAudioConfigured || health?.geminiConfigured) {
+                  const useFish =
+                    val === 'fish' ||
+                    (val === 'auto' && Boolean(health?.fishAudioConfigured));
+                  setUsingDeviceVoice(false);
+                  setActiveCloudSource(useFish ? 'fish' : 'gemini');
+                  setActiveCloudLabel(useFish ? 'Cloud voice' : settingsRef.current.voice);
+                  setGeminiTtsError(null);
+                } else if (health) {
+                  setUsingDeviceVoice(true);
+                  setDeviceVoiceName(
+                    resolveBrowserVoice(settingsRef.current.deviceVoice).voiceName
+                  );
+                  setGeminiTtsError(
+                    'Cloud voice is unavailable right now — using your device voice.'
+                  );
                 }
-                title="Next paragraph"
-                aria-label="Next paragraph"
-                className="cr-btn-secondary !px-3.5"
-              >
-                <SkipForward className="w-4 h-4" />
-              </button>
-            </div>
+              }}
+              onServerHealthChange={(health) => setServerHealth(health)}
+              onCheckServer={() => {
+                void fetchServerHealth(settingsRef.current.serverBaseUrl)
+                  .then((health) => {
+                    setServerHealth(health);
+                    setGeminiTtsError(null);
+                  })
+                  .catch(() => setServerHealth(null));
+              }}
+              onSignIn={() => void handleGoogleSignIn()}
+              onSignOut={() => void handleSignOut()}
+              getCurrentDeviceVoice={() => settingsRef.current.deviceVoice}
+              getCurrentVoice={() => settingsRef.current.voice}
+            />
+          )}
 
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => void triggerExpound()}
-                disabled={loadingExpoundAnswer}
-                className="cr-btn-secondary !px-2 w-full disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span>{loadingExpoundAnswer ? 'Thinking...' : 'Expound'}</span>
-              </button>
+          {/* Quiet Inline Mode Tabs (Read · Explain · Quiz · Notes) */}
+          <nav
+            className="flex items-center gap-5 border-b border-[var(--cr-hairline)] overflow-x-auto"
+            aria-label="Reader views"
+          >
+            {readerTabs.map((tab) => {
+              const isActive = activeView === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveView(tab.id)}
+                  className={`pb-2.5 text-xs sm:text-sm font-label whitespace-nowrap shrink-0 cursor-pointer border-b-2 transition-colors -mb-[1px] ${
+                    isActive
+                      ? 'border-[var(--cr-ink)] text-[var(--cr-ink)] font-semibold'
+                      : 'border-transparent text-[var(--cr-muted)] hover:text-[var(--cr-ink)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </nav>
 
-              <button
-                type="button"
-                onClick={() => void toggleMic()}
-                className={micListening ? 'cr-btn-primary !px-2 w-full' : 'cr-btn-secondary !px-2 w-full'}
-              >
-                {micListening ? <Mic className="w-3.5 h-3.5 shrink-0" /> : <MicOff className="w-3.5 h-3.5 shrink-0" />}
-                <span>{micListening ? 'Mic on' : 'Mic off'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleHardStop}
-                className="cr-btn-secondary !px-2 w-full"
-              >
-                <Square className="w-3.5 h-3.5 shrink-0" />
-                <span>Stop</span>
-              </button>
-            </div>
-
-            {micPermissionDenied && (
-              <div
-                role="alert"
-                className="p-3.5 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] space-y-2.5"
-              >
-                <div className="font-label text-[#111111]">
-                  Microphone Permission Needed
-                </div>
-                <p className="font-body text-xs text-[#111111] leading-snug">
-                  Chrome requires explicit microphone permission for voice commands. Allow microphone access to speak commands while reading.
+          {/* Mic Permission / Error Alerts */}
+          {micPermissionDenied && (
+            <div
+              role="alert"
+              className="p-4 rounded-2xl border border-[var(--cr-hairline-strong)] bg-[var(--cr-highlight-soft)] space-y-2.5"
+            >
+              <div className="font-heading text-sm font-semibold text-[var(--cr-ink)]">
+                Microphone permission needed
+              </div>
+              <p className="font-body text-xs text-[var(--cr-ink-secondary)] leading-relaxed">
+                Allow microphone access to interrupt playback and ask questions by voice.
+              </p>
+              {micError && (
+                <p className="font-body text-xs text-[var(--cr-ink)] pt-1 border-t border-[var(--cr-hairline)]">
+                  {micError}
                 </p>
-                {micError && (
-                  <p className="font-body text-xs text-[#111111] leading-snug pt-1 border-t border-[#111111]/20">
-                    {micError}
-                  </p>
-                )}
+              )}
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => void requestMicPermissionAndStart()}
                   disabled={requestingMicPermission}
-                  className="cr-btn-primary w-full disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="cr-btn-primary !min-h-[38px] !px-4 text-xs disabled:opacity-60"
                 >
-                  <Mic className="w-4 h-4" />
-                  {requestingMicPermission ? 'Requesting access...' : 'Allow Microphone'}
+                  <Mic className="w-3.5 h-3.5" />
+                  <span>{requestingMicPermission ? 'Requesting access...' : 'Allow microphone'}</span>
                 </button>
                 {(isRunningInIframe() ||
                   (typeof window !== 'undefined' &&
@@ -3369,607 +3549,713 @@ export function SidePanelApp({
                       href={window.location.href}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="cr-btn-secondary w-full no-underline"
+                      className="cr-btn-secondary !min-h-[38px] !px-4 text-xs no-underline inline-flex items-center gap-1.5"
                     >
-                      <ExternalLink className="w-4 h-4" />
-                      Open in new tab
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open in new tab</span>
                     </a>
                   )}
               </div>
-            )}
+            </div>
+          )}
 
-            {!micPermissionDenied && micError && (
-              <div className="p-3 rounded-[16px] border-2 border-[#111111] bg-[#FFF6A8] space-y-2">
-                <p className="font-body text-xs text-[#111111] leading-snug">{micError}</p>
-                {(isRunningInIframe() || micError.toLowerCase().includes('tab')) &&
-                  typeof window !== 'undefined' && (
-                    <a
-                      href={window.location.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="cr-btn-primary w-full no-underline"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                      Open in new tab
-                    </a>
-                  )}
-              </div>
-            )}
-          </div>
+          {!micPermissionDenied && micError && (
+            <div className="p-3.5 rounded-2xl bg-[var(--cr-highlight-soft)] border border-[var(--cr-hairline)] flex flex-wrap items-center justify-between gap-2">
+              <p className="font-body text-xs text-[var(--cr-ink)] leading-snug">{micError}</p>
+              {(isRunningInIframe() || micError.toLowerCase().includes('tab')) &&
+                typeof window !== 'undefined' && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="cr-btn-primary !min-h-[34px] !px-3 text-xs no-underline inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open in new tab</span>
+                  </a>
+                )}
+            </div>
+          )}
 
-          {/* ElevenLabs-Inspired Quick Speed & Voice Dropdown Strip */}
-          {(() => {
-            const selectedGemini = GEMINI_VOICE_IDS.has(settings.voice) ? settings.voice : 'Kore';
-            const showFish =
-              !usingDeviceVoice &&
-              (activeCloudSource === 'fish' ||
-                settings.ttsProvider === 'fish' ||
-                (settings.ttsProvider === 'auto' && Boolean(serverHealth?.fishAudioConfigured)));
-            const voiceButtonLabel = usingDeviceVoice
-              ? deviceVoiceName
-              : showFish
-                ? activeCloudLabel || 'Fish Audio'
-                : selectedGemini;
+          {/* Active Reader View */}
+          {activeView === 'expound' && (
+            <ExpoundPanel
+              result={expoundResult}
+              loadingAnswer={loadingExpoundAnswer}
+              loadingArticles={loadingArticles}
+              loadingArticlesSummary={loadingArticlesSummary}
+              error={expoundError}
+              awaitingContinue={awaitingContinue}
+              onContinueReading={() => {
+                setAwaitingContinueSync(false);
+                void startReadingFrom(currentParaRef.current, currentSentenceRef.current);
+              }}
+              onOpenUrl={(url) => {
+                if (onNavigateExternal) {
+                  onNavigateExternal(url);
+                } else if (bridge) {
+                  bridge.openExternalUrl(url);
+                } else {
+                  window.open(url, '_blank', 'noopener,noreferrer');
+                }
+              }}
+              onExpoundCurrent={() => void triggerExpound()}
+              onFindMoreArticles={() => void triggerFindArticles()}
+              onSummarizeArticles={() => void triggerSummarizeArticles()}
+            />
+          )}
 
-            return (
-              <div className="pt-2.5 border-t border-[#F2F2EE] flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {/* Speed Dropdown */}
-                  <div className="relative" data-dropdown-root="true">
+          {activeView === 'paragraphs' && (
+            <div className="space-y-5">
+              {!source || source.paragraphs.length === 0 ? (
+                <div className="py-12 text-center space-y-5">
+                  <Mascot status="idle" lipSyncRef={lipSyncRef} sentencePulse={0} width={84} />
+                  <div className="space-y-1.5">
+                    <h2 className="font-heading text-xl font-semibold text-[var(--cr-ink)]">
+                      Nothing loaded yet
+                    </h2>
+                    <p className="font-body text-sm text-[var(--cr-muted)] max-w-md mx-auto">
+                      Start listening with the Welcome Guide, or load a PDF, EPUB, link, or pasted text.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                     <button
                       type="button"
-                      onClick={() => {
-                        setShowSpeedMenu((v) => !v);
-                        setShowVoiceMenu(false);
-                        setShowSourceMenu(false);
-                        setShowToolsMenu(false);
-                      }}
-                      aria-haspopup="menu"
-                      aria-expanded={showSpeedMenu}
-                      title="Reading speed"
-                      className={`h-9 px-3 inline-flex items-center gap-1.5 rounded-full border-2 border-[#111111] font-label text-xs tabular-nums cursor-pointer ${
-                        showSpeedMenu ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-                      }`}
+                      onClick={() => handleLoadWelcomeSample(true)}
+                      className="cr-btn-primary !min-h-[40px] !px-5 text-xs inline-flex items-center gap-1.5"
                     >
-                      <Gauge className="w-3.5 h-3.5 shrink-0" />
-                      <span>{settings.speed.toFixed(2)}x</span>
-                      <ChevronDown className="w-3 h-3 shrink-0" />
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Try Welcome Guide</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="cr-btn-secondary !min-h-[40px] !px-4 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Upload PDF / EPUB</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowUrlBar(true)}
+                      className="cr-btn-secondary !min-h-[40px] !px-4 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Add link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPasteTextModal(true)}
+                      className="cr-btn-secondary !min-h-[40px] !px-4 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Paste text</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <BookReaderSurface
+                  source={source}
+                  currentParaIndex={currentParaIndex}
+                  status={status}
+                  activeWord={activeWord}
+                  currentSentenceText={currentSentenceText}
+                  onStartFromParagraph={(paraIdx, sentenceIdx = 0) => {
+                    void startReadingFrom(paraIdx, sentenceIdx);
+                  }}
+                  onExplainParagraph={(paraIdx) => {
+                    void triggerExpound(paraIdx);
+                  }}
+                  onSaveNoteForParagraph={(paraIdx) => {
+                    void handleSaveNote(paraIdx);
+                  }}
+                  showSearchBar={showSectionSearch}
+                  onToggleSearchBar={() => setShowSectionSearch((v) => !v)}
+                  searchQuery={startQuery}
+                  onSearchQueryChange={setStartQuery}
+                  onSubmitSearch={(q) => void handleSmartPlay(q)}
+                  savedParagraphIndices={notes
+                    .filter((n) => n.sourceId === source.id)
+                    .map((n) => n.paragraphIndex)}
+                  playbackSpeed={settings.speed}
+                  appearancePrefs={{
+                    ...appearancePrefs,
+                    theme: settings.darkMode ? 'dark' : appearancePrefs.theme === 'dark' ? 'paper' : appearancePrefs.theme,
+                  }}
+                  onUpdateAppearancePrefs={(patch) => {
+                    setAppearancePrefs((prev) => {
+                      const next = { ...prev, ...patch };
+                      saveAppearancePrefs(next);
+                      return next;
+                    });
+                    if (patch.theme === 'dark') {
+                      updateSettings({ darkMode: true });
+                    } else if (patch.theme === 'paper' || patch.theme === 'sepia') {
+                      if (settings.darkMode) updateSettings({ darkMode: false });
+                    }
+                  }}
+                  onQuickRecap={() => void triggerRecapMissed()}
+                />
+              )}
 
-                    {showSpeedMenu && (
-                      <div
-                        role="menu"
-                        className="absolute left-0 top-full mt-1.5 w-40 cr-card p-1.5 z-40 space-y-0.5"
-                      >
-                        {[0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15].map((speedOption) => {
-                          const isSelected = Math.abs(settings.speed - speedOption) < 0.01;
+              {(!source || source.paragraphs.length === 0) && unfinishedCourses.length > 0 && (
+                <div className="pt-4 border-t border-[var(--cr-hairline)] space-y-2">
+                  <span className="font-label text-xs text-[var(--cr-muted)]">
+                    Pick up where you left off
+                  </span>
+                  <ul className="divide-y divide-[var(--cr-hairline)]">
+                    {unfinishedCourses.slice(0, 3).map((course) => {
+                      const isCurrent = source?.id === course.id;
+                      const canResumeDirect = isCurrent || Boolean(course.url);
+                      return (
+                        <li
+                          key={course.id}
+                          className="py-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-heading text-sm font-medium text-[var(--cr-ink)] truncate">
+                              {course.title}
+                            </div>
+                            <div className="font-body text-xs text-[var(--cr-muted)] tabular-nums">
+                              Section {course.currentParagraph} of {course.totalParagraphs}
+                            </div>
+                          </div>
+                          {canResumeDirect ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isCurrent) {
+                                  void startReadingFrom(course.currentParagraph, 0);
+                                } else if (course.url) {
+                                  setCourseUrlInput(course.url);
+                                  void handleLoadCourseUrl(course.url, true);
+                                }
+                              }}
+                              className="h-8 px-3 rounded-full bg-[var(--cr-wash)] hover:bg-[var(--cr-ink)] hover:text-[var(--cr-surface)] text-[var(--cr-ink)] font-label text-xs cursor-pointer shrink-0 transition-colors"
+                            >
+                              Resume
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => fileInputRef.current?.click()}
+                              className="cr-btn-secondary !min-h-[34px] !px-3 text-xs shrink-0"
+                            >
+                              Re-add file
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeView === 'quiz' && (
+            <QuizPanel
+              questions={quizQuestions}
+              currentQuestionIndex={quizIndex}
+              loading={quizLoading}
+              error={quizError}
+              completed={quizCompleted}
+              onStartQuiz={() => void startQuiz()}
+              onSubmitAnswer={(ans) => void submitQuizAnswer(ans)}
+              onContinueReading={() => {
+                setAwaitingContinueSync(false);
+                void startReadingFrom(currentParaRef.current, currentSentenceRef.current);
+              }}
+            />
+          )}
+
+          {activeView === 'notes' && (
+            <NotesPanel
+              notes={notes}
+              currentSourceId={source?.id}
+              onJumpToParagraph={(note) => {
+                if (note.sourceId === source?.id) {
+                  setActiveView('paragraphs');
+                  void startReadingFrom(note.paragraphIndex, 0);
+                } else if (note.sourceUrl) {
+                  if (bridge) {
+                    bridge.openExternalUrl(note.sourceUrl);
+                  } else {
+                    window.open(note.sourceUrl, '_blank', 'noopener,noreferrer');
+                  }
+                }
+              }}
+              onDeleteNote={(id) => {
+                setNotes((prev) => {
+                  const next = prev.filter((n) => n.id !== id);
+                  void saveNotesList(next);
+                  return next;
+                });
+                void deleteNoteFromCloud(id);
+              }}
+              onSaveCurrentNote={() => void handleSaveNote()}
+              noteComments={noteComments}
+            />
+          )}
+
+          {activeView === 'calendar' && (
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => setActiveView('paragraphs')}
+                className="font-label text-xs inline-flex items-center gap-1.5 text-[var(--cr-muted)] hover:text-[var(--cr-ink)] cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to reading</span>
+              </button>
+              <StudyCalendar studyLog={studyLog} />
+            </div>
+          )}
+
+          {showDiagnostics && (
+            <ReaderDiagnosticsDrawer
+              debugEntries={debugEntries}
+              onClear={clearDebugLog}
+              onClose={() => setShowDiagnostics(false)}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Floating Bottom Audio Dock (ElevenReader Signature!) */}
+      <div className="sticky bottom-0 z-30 px-3 sm:px-6 pb-3 sm:pb-4 pt-2 pointer-events-none">
+        <div
+          className={`pointer-events-auto mx-auto cr-dock overflow-visible ${
+            isExtension ? 'max-w-[384px]' : 'max-w-[660px]'
+          }`}
+        >
+          {/* Thin Interactive Progress Scrubber */}
+          <div className="px-4 pt-2.5">
+            <button
+              type="button"
+              aria-label={`Reading progress: ${progressPercent}%`}
+              disabled={!totalParagraphs}
+              onClick={(e) => {
+                if (!totalParagraphs) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+                const targetIdx = Math.max(1, Math.min(totalParagraphs, Math.ceil(ratio * totalParagraphs)));
+                void startReadingFrom(targetIdx, 0);
+              }}
+              className="w-full h-3 flex items-center cursor-pointer disabled:cursor-default group"
+            >
+              <div className="w-full h-[3px] rounded-full bg-[var(--cr-hairline-strong)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--cr-ink)] group-hover:bg-[var(--cr-yellow)] rounded-full transition-all duration-150"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            </button>
+          </div>
+
+          {/* Live Voice / Command Feedback Line (only when active) */}
+          {(interimTranscript || lastCommandLabel) && (
+            <div className="px-4 pb-0.5 text-[11px] font-body text-[var(--cr-muted)] truncate text-center">
+              {interimTranscript ? `Hearing: "${interimTranscript}"` : lastCommandLabel}
+            </div>
+          )}
+
+          {/* Main Compact Transport Row */}
+          <div className="px-3 sm:px-4 pb-3 pt-1 flex items-center justify-between gap-2">
+            {/* Left: Speed & Voice Popovers (open UPWARD) */}
+            <div className="flex items-center gap-1 min-w-0">
+              <div className="relative" data-dropdown-root="true">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSpeedMenu((v) => !v);
+                    setShowVoiceMenu(false);
+                    setShowSourceMenu(false);
+                    setShowToolsMenu(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={showSpeedMenu}
+                  title="Reading speed"
+                  className={`h-9 px-2.5 inline-flex items-center gap-1 rounded-full font-label text-xs tabular-nums cursor-pointer transition-colors ${
+                    showSpeedMenu
+                      ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)]'
+                      : 'text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
+                  }`}
+                >
+                  <span>{settings.speed.toFixed(2).replace(/\.00$/, '')}x</span>
+                </button>
+
+                {showSpeedMenu && (
+                  <div
+                    role="menu"
+                    className="absolute left-0 bottom-full mb-2 w-40 rounded-2xl border border-[var(--cr-hairline)] bg-[var(--cr-surface)] p-1.5 z-50 space-y-0.5"
+                    style={{ boxShadow: 'var(--cr-shadow-modal)' }}
+                  >
+                    {[0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0].map((speedOption) => {
+                      const isSelected = Math.abs(settings.speed - speedOption) < 0.01;
+                      return (
+                        <button
+                          key={speedOption}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          onClick={() => {
+                            setShowSpeedMenu(false);
+                            updateSettings({ speed: speedOption });
+                            setLastCommandLabel(`Speed: ${speedOption.toFixed(2).replace(/\.00$/, '')}x`);
+                            if (isReadingRef.current && sourceRef.current) {
+                              void startReadingFrom(
+                                currentParaRef.current,
+                                currentSentenceRef.current
+                              );
+                            }
+                          }}
+                          className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-body cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)] font-semibold'
+                              : 'hover:bg-[var(--cr-wash)]/60 text-[var(--cr-ink-secondary)]'
+                          }`}
+                        >
+                          <span className="tabular-nums">
+                            {speedOption.toFixed(2).replace(/\.00$/, '')}x{speedOption === 1 ? ' · Normal' : ''}
+                          </span>
+                          {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {!isExtension && (
+                <div className="relative hidden sm:block min-w-0" data-dropdown-root="true">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowVoiceMenu((v) => !v);
+                      setShowSpeedMenu(false);
+                      setShowSourceMenu(false);
+                      setShowToolsMenu(false);
+                    }}
+                    aria-haspopup="menu"
+                    aria-expanded={showVoiceMenu}
+                    title="Choose or preview voice"
+                    className={`h-9 max-w-[130px] px-2.5 inline-flex items-center gap-1 rounded-full font-label text-xs cursor-pointer transition-colors ${
+                      showVoiceMenu
+                        ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)]'
+                        : 'text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
+                    }`}
+                  >
+                    <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{shortVoiceLabel}</span>
+                  </button>
+
+                  {showVoiceMenu && (
+                    <div
+                      role="menu"
+                      className="absolute left-0 bottom-full mb-2 w-60 rounded-2xl border border-[var(--cr-hairline)] bg-[var(--cr-surface)] p-2.5 z-50 space-y-2"
+                      style={{ boxShadow: 'var(--cr-shadow-modal)' }}
+                    >
+                      <span className="font-label text-[11px] block px-2 text-[var(--cr-muted)]">
+                        Narrator voice
+                      </span>
+                      <div className="space-y-0.5">
+                        {GEMINI_VOICES.map((v) => {
+                          const isSelected = selectedGeminiVoice === v.id;
                           return (
                             <button
-                              key={speedOption}
+                              key={v.id}
                               type="button"
                               role="menuitemradio"
                               aria-checked={isSelected}
                               onClick={() => {
-                                setShowSpeedMenu(false);
-                                updateSettings({ speed: speedOption });
-                                setLastCommandLabel(`Speed: ${speedOption.toFixed(2)}x`);
-                                if (isReadingRef.current && sourceRef.current) {
-                                  void startReadingFrom(
-                                    currentParaRef.current,
-                                    currentSentenceRef.current
-                                  );
-                                }
+                                handleVoiceChange(v.id);
+                                setShowVoiceMenu(false);
                               }}
-                              className={`w-full flex items-center justify-between px-3 py-1.5 rounded-[12px] text-xs font-body font-semibold cursor-pointer ${
+                              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-body cursor-pointer transition-colors ${
                                 isSelected
-                                  ? 'bg-[#FFE600] text-[#111111]'
-                                  : 'hover:bg-[#FFF6A8] text-[#111111]'
+                                  ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)] font-semibold'
+                                  : 'hover:bg-[var(--cr-wash)]/60 text-[var(--cr-ink-secondary)]'
                               }`}
                             >
-                              <span className="tabular-nums">
-                                {speedOption.toFixed(2)}x{speedOption === 1 ? ' · Normal' : ''}
-                              </span>
+                              <span>{v.label}</span>
                               {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
                             </button>
                           );
                         })}
                       </div>
-                    )}
-                  </div>
 
-                  {/* Voice Dropdown */}
-                  <div className="relative min-w-0" data-dropdown-root="true">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowVoiceMenu((v) => !v);
-                        setShowSpeedMenu(false);
-                        setShowSourceMenu(false);
-                        setShowToolsMenu(false);
-                      }}
-                      aria-haspopup="menu"
-                      aria-expanded={showVoiceMenu}
-                      title="Choose or preview voice"
-                      className={`h-9 max-w-[175px] px-3 inline-flex items-center gap-1.5 rounded-full border-2 border-[#111111] font-label text-xs cursor-pointer ${
-                        showVoiceMenu ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-                      }`}
-                    >
-                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{voiceButtonLabel}</span>
-                      <ChevronDown className="w-3 h-3 shrink-0" />
-                    </button>
-
-                    {showVoiceMenu && (
-                      <div
-                        role="menu"
-                        className="absolute left-0 top-full mt-1.5 w-60 cr-card p-2.5 z-40 space-y-2"
-                      >
-                        <div className="space-y-1">
-                          <span className="font-label text-[11px] block px-1 text-[#111111]">
-                            Narrator Voice
-                          </span>
-                          <div className="space-y-0.5">
-                            {GEMINI_VOICES.map((v) => {
-                              const isSelected = selectedGemini === v.id;
-                              return (
-                                <button
-                                  key={v.id}
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={isSelected}
-                                  onClick={() => {
-                                    handleVoiceChange(v.id);
-                                    setShowVoiceMenu(false);
-                                  }}
-                                  className={`w-full flex items-center justify-between px-3 py-1.5 rounded-[12px] text-xs font-body font-semibold cursor-pointer ${
-                                    isSelected
-                                      ? 'bg-[#FFE600] text-[#111111]'
-                                      : 'hover:bg-[#FFF6A8] text-[#111111]'
-                                  }`}
+                      {(usingDeviceVoice || settings.ttsProvider === 'browser') &&
+                        rankedBrowserVoices.length > 0 && (
+                          <div className="pt-2 border-t border-[var(--cr-hairline)] space-y-1">
+                            <span className="font-label text-[11px] block px-2 text-[var(--cr-muted)]">
+                              Device voice
+                            </span>
+                            <select
+                              aria-label="Select free device voice"
+                              value={settings.deviceVoice || 'auto'}
+                              onChange={(e) => handleDeviceVoiceChange(e.target.value)}
+                              className="cr-input w-full text-xs !min-h-[34px] !py-1"
+                            >
+                              <option value="auto">
+                                Auto ({rankedBrowserVoices[0]?.voice.name || 'Default'})
+                              </option>
+                              {rankedBrowserVoices.map((rv, idx) => (
+                                <option
+                                  key={`${rv.voice.voiceURI}::${rv.voice.name}::${rv.voice.lang}::${idx}`}
+                                  value={rv.voice.name}
                                 >
-                                  <span>{v.label}</span>
-                                  {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        {(usingDeviceVoice || settings.ttsProvider === 'browser') &&
-                          rankedBrowserVoices.length > 0 && (
-                            <div className="pt-2 border-t border-[#F2F2EE] space-y-1">
-                              <span className="font-label text-[11px] block px-1 text-[#111111]">
-                                Device Voice
-                              </span>
-                              <select
-                                aria-label="Select free device voice"
-                                value={settings.deviceVoice || 'auto'}
-                                onChange={(e) => handleDeviceVoiceChange(e.target.value)}
-                                className="w-full px-2.5 py-1.5 bg-[#FFF6A8] border-2 border-[#111111] rounded-full font-body text-xs text-[#111111]"
-                              >
-                                <option value="auto">
-                                  Auto ({rankedBrowserVoices[0]?.voice.name || 'Default'})
+                                  {rv.voice.name} ({rv.tierLabel})
                                 </option>
-                                {rankedBrowserVoices.map((rv, idx) => (
-                                  <option
-                                    key={`${rv.voice.voiceURI}::${rv.voice.name}::${rv.voice.lang}::${idx}`}
-                                    value={rv.voice.name}
-                                  >
-                                    {rv.voice.name} ({rv.tierLabel})
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          )}
-
-                        <div className="pt-2 border-t border-[#F2F2EE] flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void handlePreviewVoice()}
-                            disabled={previewingVoice}
-                            className="cr-btn-primary !min-h-[36px] !px-3 w-full text-xs disabled:opacity-60"
-                          >
-                            {previewingVoice ? 'Speaking...' : 'Preview voice'}
-                          </button>
-                        </div>
-
-                        {previewSourceNotice && (
-                          <p className="font-body text-[11px] text-[#111111] bg-[#FFF6A8] px-2.5 py-1.5 rounded-[10px] border border-[#111111] break-words">
-                            {previewSourceNotice}
-                          </p>
+                              ))}
+                            </select>
+                          </div>
                         )}
-                      </div>
-                    )}
-                  </div>
-                </div>
 
+                      <div className="pt-2 border-t border-[var(--cr-hairline)]">
+                        <button
+                          type="button"
+                          onClick={() => void handlePreviewVoice()}
+                          disabled={previewingVoice}
+                          className="cr-btn-primary !min-h-[34px] !px-3 w-full text-xs disabled:opacity-60"
+                        >
+                          {previewingVoice ? 'Speaking...' : 'Preview voice'}
+                        </button>
+                      </div>
+
+                      {previewSourceNotice && (
+                        <p className="font-body text-[11px] text-[var(--cr-ink-secondary)] bg-[var(--cr-wash)] px-2.5 py-1.5 rounded-xl break-words">
+                          {previewSourceNotice}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Center: Core Transport (Prev · Play/Pause · Stop · Next) */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = Math.max(1, currentParaIndex - 1);
+                  if (status === 'reading') {
+                    void startReadingFrom(target, 0);
+                  } else {
+                    currentParaRef.current = target;
+                    setCurrentParaIndex(target);
+                    onActiveParagraphChange?.(target);
+                  }
+                }}
+                title="Previous section"
+                aria-label="Previous section"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] cursor-pointer transition-colors"
+              >
+                <SkipBack className="w-[18px] h-[18px]" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePlayOrPause}
+                aria-label={status === 'reading' ? 'Pause reading' : 'Start reading'}
+                className="w-11 h-11 inline-flex items-center justify-center rounded-full bg-[var(--cr-ink)] text-[var(--cr-surface)] hover:opacity-90 active:scale-95 cursor-pointer transition-all shrink-0"
+              >
+                {status === 'reading' ? (
+                  <Pause className="w-5 h-5 fill-current" />
+                ) : (
+                  <Play className="w-5 h-5 fill-current ml-0.5" />
+                )}
+              </button>
+
+              {(status === 'reading' || status === 'paused') && (
+                <button
+                  type="button"
+                  onClick={handleHardStop}
+                  title="Stop reading"
+                  aria-label="Stop reading"
+                  className="w-9 h-9 inline-flex items-center justify-center rounded-full bg-[var(--cr-wash)] text-[var(--cr-ink)] hover:bg-[var(--cr-ink)] hover:text-[var(--cr-surface)] cursor-pointer transition-colors shrink-0"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const target = Math.min(totalParagraphs || 1, currentParaIndex + 1);
+                  if (status === 'reading') {
+                    void startReadingFrom(target, 0);
+                  } else {
+                    currentParaRef.current = target;
+                    setCurrentParaIndex(target);
+                    onActiveParagraphChange?.(target);
+                  }
+                }}
+                title="Next section"
+                aria-label="Next section"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] cursor-pointer transition-colors"
+              >
+                <SkipForward className="w-[18px] h-[18px]" />
+              </button>
+            </div>
+
+            {/* Right: Recap + Voice Mic */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => void triggerRecapMissed()}
+                disabled={loadingExpoundAnswer}
+                title="Recap missed section (R)"
+                aria-label="Recap missed section"
+                className="h-9 px-2.5 inline-flex items-center gap-1 rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] font-label text-xs cursor-pointer disabled:opacity-50 transition-colors"
+              >
+                <History className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Recap</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void toggleMic()}
+                title={
+                  micListening
+                    ? 'Hands-free voice is on — say "Stop" or "What does this mean?"'
+                    : 'Turn on hands-free voice ("Stop", "What does this mean?")'
+                }
+                aria-label={micListening ? 'Stop voice listening' : 'Turn on hands-free voice'}
+                aria-pressed={micListening}
+                className={`h-9 px-2.5 inline-flex items-center gap-1.5 rounded-full font-label text-xs cursor-pointer transition-colors whitespace-nowrap ${
+                  micListening
+                    ? 'bg-[var(--cr-yellow)] text-[#141413]'
+                    : 'text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
+                }`}
+              >
+                {micListening ? (
+                  <Mic className="w-4 h-4 shrink-0" />
+                ) : (
+                  <MicOff className="w-4 h-4 shrink-0" />
+                )}
+                <span className="text-[11px] font-medium">
+                  {micListening ? 'Listening' : 'Voice'}
+                </span>
+              </button>
+
+              {/* Sleep Timer Popover */}
+              <div className="relative" data-dropdown-root="true">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSleepMenu((v) => !v);
+                    setShowSpeedMenu(false);
+                    setShowVoiceMenu(false);
+                    setShowToolsMenu(false);
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={showSleepMenu}
+                  title="Sleep timer"
+                  aria-label="Sleep timer"
+                  className={`h-9 px-2 inline-flex items-center gap-1 rounded-full font-label text-xs tabular-nums cursor-pointer transition-colors ${
+                    sleepMode !== 'off' || showSleepMenu
+                      ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)]'
+                      : 'text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)]'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5 shrink-0" />
+                  {sleepMode !== 'off' && (
+                    <span className="text-[11px] font-medium">
+                      {sleepMode === 'end'
+                        ? 'End'
+                        : `${Math.max(1, Math.ceil(sleepSecondsLeft / 60))}m`}
+                    </span>
+                  )}
+                </button>
+
+                {showSleepMenu && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 bottom-full mb-2 w-44 rounded-2xl border border-[var(--cr-hairline)] bg-[var(--cr-surface)] p-1.5 z-50 space-y-0.5"
+                    style={{ boxShadow: 'var(--cr-shadow-modal)' }}
+                  >
+                    <span className="font-label text-[11px] block px-3 py-1 text-[var(--cr-muted)]">
+                      Sleep timer
+                    </span>
+                    {(
+                      [
+                        { id: 'off', label: 'Off' },
+                        { id: 15, label: '15 minutes' },
+                        { id: 30, label: '30 minutes' },
+                        { id: 45, label: '45 minutes' },
+                        { id: 'end', label: 'End of section' },
+                      ] as Array<{ id: 'off' | 'end' | number; label: string }>
+                    ).map((opt) => {
+                      const isSelected = sleepMode === opt.id;
+                      return (
+                        <button
+                          key={String(opt.id)}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          onClick={() => {
+                            setShowSleepMenu(false);
+                            setSleepMode(opt.id);
+                            if (opt.id === 'off') {
+                              setSleepTargetAt(null);
+                              setSleepSecondsLeft(0);
+                              sleepEndSectionRef.current = null;
+                              setLastCommandLabel('Sleep timer off');
+                            } else if (opt.id === 'end') {
+                              setSleepTargetAt(null);
+                              setSleepSecondsLeft(0);
+                              sleepEndSectionRef.current = currentParaRef.current || 1;
+                              setLastCommandLabel('Stopping after this section');
+                            } else {
+                              sleepEndSectionRef.current = null;
+                              setSleepTargetAt(Date.now() + opt.id * 60_000);
+                              setSleepSecondsLeft(opt.id * 60);
+                              setLastCommandLabel(`Sleep timer: ${opt.id} min`);
+                            }
+                          }}
+                          className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-body cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-[var(--cr-wash)] text-[var(--cr-ink)] font-semibold'
+                              : 'hover:bg-[var(--cr-wash)]/60 text-[var(--cr-ink-secondary)]'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {!isExtension && (
                 <button
                   type="button"
                   onClick={handleRepeat}
                   title="Repeat sentence"
                   aria-label="Repeat sentence"
-                  className="w-9 h-9 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] shrink-0 cursor-pointer"
+                  className="hidden sm:inline-flex w-9 h-9 items-center justify-center rounded-full text-[var(--cr-ink-secondary)] hover:bg-[var(--cr-wash)] hover:text-[var(--cr-ink)] cursor-pointer transition-colors"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
-              </div>
-            );
-          })()}
-
-          {/* Optional Voice Feedback */}
-          {(interimTranscript || lastCommandLabel) && (
-            <div className="pt-2 border-t border-[#F2F2EE] flex items-center justify-between gap-2 text-xs">
-              <span className="font-body text-xs text-[#111111] truncate">
-                {interimTranscript ? `Hearing: "${interimTranscript}"` : lastCommandLabel}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* Clean 4-Tab Content Switcher */}
-        <div className="grid grid-cols-4 gap-1.5">
-          {(
-            [
-              { id: 'paragraphs', label: 'Read' },
-              { id: 'expound', label: 'Expound' },
-              { id: 'quiz', label: 'Quiz' },
-              { id: 'notes', label: `Notes (${notes.length})` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveView(tab.id)}
-              className={`px-2 py-2 rounded-full border-2 border-[#111111] font-label text-[11px] text-center whitespace-nowrap truncate cursor-pointer ${
-                activeView === tab.id ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        {/* Below-Card Section */}
-        {activeView === 'expound' && (
-          <ExpoundPanel
-            result={expoundResult}
-            loadingAnswer={loadingExpoundAnswer}
-            loadingArticles={loadingArticles}
-            loadingArticlesSummary={loadingArticlesSummary}
-            error={expoundError}
-            awaitingContinue={awaitingContinue}
-            onContinueReading={() => {
-              setAwaitingContinueSync(false);
-              void startReadingFrom(currentParaRef.current, currentSentenceRef.current);
-            }}
-            onOpenUrl={(url) => {
-              if (onNavigateExternal) {
-                onNavigateExternal(url);
-              } else {
-                bridge.openExternalUrl(url);
-              }
-            }}
-            onExpoundCurrent={() => void triggerExpound()}
-            onFindMoreArticles={() => void triggerFindArticles()}
-            onSummarizeArticles={() => void triggerSummarizeArticles()}
-          />
-        )}
-
-        {activeView === 'paragraphs' && (
-          <div className="space-y-3">
-            {unfinishedCourses.length > 0 && (
-              <div className="cr-card-soft p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-label text-[#111111]">Unfinished courses</span>
-                  <span className="font-body text-xs text-[#111111]">
-                    Ready to resume hands-free
-                  </span>
-                </div>
-                <ul className="space-y-1.5">
-                  {unfinishedCourses.slice(0, 3).map((course) => {
-                    const isCurrent = source?.id === course.id;
-                    const canResumeDirect = isCurrent || Boolean(course.url);
-                    return (
-                      <li
-                        key={course.id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-[14px] border-2 border-[#111111] bg-[#FFFFFF]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="font-body text-xs font-semibold text-[#111111] truncate">
-                            {course.title}
-                          </div>
-                          <div className="font-body text-[11px] text-[#111111] tabular-nums">
-                            Paragraph {course.currentParagraph} of {course.totalParagraphs}
-                          </div>
-                        </div>
-                        {canResumeDirect ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isCurrent) {
-                                void startReadingFrom(course.currentParagraph, 0);
-                              } else if (course.url) {
-                                setCourseUrlInput(course.url);
-                                void handleLoadCourseUrl(course.url, true);
-                              }
-                            }}
-                            className="font-label text-[11px] px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFE600] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                          >
-                            Resume #{course.currentParagraph}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => fileInputRef.current?.click()}
-                            className="font-label text-[11px] px-3 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer shrink-0"
-                          >
-                            Re-open file
-                          </button>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            )}
-            {/* Compact Paragraphs Header + On-Demand Section Search */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2 px-1">
-                <span className="font-label text-[#111111]">
-                  Paragraphs ({totalParagraphs})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowSectionSearch((v) => !v)}
-                  aria-expanded={showSectionSearch}
-                  className={`font-label text-[11px] px-2.5 py-1 rounded-full border-2 border-[#111111] inline-flex items-center gap-1 cursor-pointer ${
-                    showSectionSearch ? 'bg-[#FFE600]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-                  }`}
-                >
-                  <Search className="w-3 h-3 shrink-0" />
-                  <span>Jump to topic</span>
-                </button>
-              </div>
-
-              {showSectionSearch && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleSmartPlay(startQuery);
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={startQuery}
-                    onChange={(e) => setStartQuery(e.target.value)}
-                    placeholder="Start from section about..."
-                    className="flex-1 min-w-0 min-h-[44px] px-4 bg-[#FFFFFF] border-2 border-[#111111] rounded-full font-body text-sm text-[#111111] focus:outline-none focus:bg-[#FFF6A8]"
-                  />
-                  <button type="submit" className="cr-btn-secondary !min-h-[44px] !px-4">
-                    Go
-                  </button>
-                </form>
               )}
             </div>
-
-            {!source || source.paragraphs.length === 0 ? (
-              <div className="cr-card p-5 text-center space-y-2">
-                <FileText className="w-6 h-6 mx-auto text-[#111111]" />
-                <p className="font-body text-[#111111]">
-                  Use the + Source dropdown at the top to load a page, URL, or PDF/EPUB.
-                </p>
-              </div>
-            ) : (
-              <ul className="space-y-2">
-                {source.paragraphs.map((para) => {
-                  const isActive = para.index === currentParaIndex;
-                  const summaryKey = `${source.id}::${para.id}::${para.index}`;
-                  const summaryText = paragraphSummaries[summaryKey];
-                  const isSummaryExpanded = Boolean(expandedSummaries[summaryKey]);
-                  const isSummarizing = Boolean(summarizingParagraphs[summaryKey]);
-                  const summaryErr = summaryErrors[summaryKey];
-
-                  return (
-                    <li
-                      key={para.id}
-                      ref={(el) => {
-                        paragraphItemRefs.current[para.index] = el;
-                      }}
-                      onClick={() => void startReadingFrom(para.index, 0)}
-                      className={`p-4 rounded-[24px] border-2 border-[#111111] cursor-pointer transition-colors ${
-                        isActive ? 'bg-[#FFF6A8]' : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]/50'
-                      }`}
-                    >
-                      <div className="flex items-start gap-3">
-                        <span
-                          className={`font-heading font-bold text-sm tabular-nums px-2.5 py-0.5 rounded-full border-2 border-[#111111] shrink-0 ${
-                            isActive ? 'bg-[#FFE600]' : 'bg-[#FFFFFF]'
-                          }`}
-                        >
-                          {para.index}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2 mb-1">
-                            <div className="font-label text-[#111111] truncate">
-                              {para.kind.replace('-', ' ')}
-                              {para.pageNumber ? ` · Page ${para.pageNumber}` : ''}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleToggleParagraphSummary(para);
-                              }}
-                              disabled={isSummarizing}
-                              title={summaryText || 'Generate a one-sentence Gemini summary'}
-                              aria-expanded={isSummaryExpanded}
-                              className={`font-label text-[11px] px-2.5 py-1 rounded-full border-2 border-[#111111] inline-flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60 ${
-                                isSummaryExpanded && summaryText
-                                  ? 'bg-[#FFE600]'
-                                  : 'bg-[#FFFFFF] hover:bg-[#FFF6A8]'
-                              }`}
-                            >
-                              <Sparkles className="w-3 h-3" />
-                              {isSummarizing
-                                ? 'Summarizing...'
-                                : isSummaryExpanded && summaryText
-                                  ? 'Hide summary'
-                                  : summaryText
-                                    ? 'Summary'
-                                    : 'Summarize'}
-                            </button>
-                          </div>
-                          <p className="font-body text-[#111111] line-clamp-3">
-                            {para.rawText}
-                          </p>
-                          {(isSummaryExpanded || isSummarizing) && (
-                            <div
-                              onClick={(e) => e.stopPropagation()}
-                              className={`mt-2.5 px-3 py-2 rounded-[14px] border-2 border-[#111111] font-body text-xs text-[#111111] cursor-default ${
-                                isActive ? 'bg-[#FFFFFF]' : 'bg-[#FFF6A8]'
-                              }`}
-                            >
-                              {isSummarizing ? (
-                                <span className="font-semibold">Generating one-sentence summary...</span>
-                              ) : summaryErr ? (
-                                <span>{summaryErr}</span>
-                              ) : summaryText ? (
-                                <span>
-                                  <strong>Summary:</strong> {summaryText}
-                                </span>
-                              ) : null}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
           </div>
-        )}
-
-        {activeView === 'quiz' && (
-          <QuizPanel
-            questions={quizQuestions}
-            currentQuestionIndex={quizIndex}
-            loading={quizLoading}
-            error={quizError}
-            completed={quizCompleted}
-            onStartQuiz={() => void startQuiz()}
-            onSubmitAnswer={(ans) => void submitQuizAnswer(ans)}
-            onContinueReading={() => {
-              setAwaitingContinueSync(false);
-              void startReadingFrom(currentParaRef.current, currentSentenceRef.current);
-            }}
-          />
-        )}
-
-        {activeView === 'notes' && (
-          <NotesPanel
-            notes={notes}
-            currentSourceId={source?.id}
-            onJumpToParagraph={(note) => {
-              if (note.sourceId === source?.id) {
-                setActiveView('paragraphs');
-                void startReadingFrom(note.paragraphIndex, 0);
-              } else if (note.sourceUrl) {
-                bridge.openExternalUrl(note.sourceUrl);
-              }
-            }}
-            onDeleteNote={(id) => {
-              setNotes((prev) => {
-                const next = prev.filter((n) => n.id !== id);
-                void saveNotesList(next);
-                return next;
-              });
-            }}
-            onSaveCurrentNote={() => void handleSaveNote()}
-          />
-        )}
-
-        {activeView === 'calendar' && (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between px-1">
-              <button
-                type="button"
-                onClick={() => setActiveView('paragraphs')}
-                className="font-label text-xs inline-flex items-center gap-1 px-2.5 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Back to reading</span>
-              </button>
-            </div>
-            <StudyCalendar studyLog={studyLog} />
-          </div>
-        )}
-
-        {/* Diagnostics Log Drawer (hidden unless opened from Tools dropdown) */}
-        {showDiagnostics && (
-          <div className="cr-card p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#F2F2EE]">
-              <div>
-                <span className="font-label block text-[#111111]">
-                  Diagnostics ({debugEntries.length})
-                </span>
-                <span className="font-body text-xs text-[#111111]">
-                  Mic status, heard phrases, and Gemini calls
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={clearDebugLog}
-                  className="font-label px-2.5 py-1 rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowDiagnostics(false)}
-                  aria-label="Close diagnostics"
-                  className="w-7 h-7 inline-flex items-center justify-center rounded-full border-2 border-[#111111] bg-[#FFFFFF] hover:bg-[#FFF6A8] cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {debugEntries.length === 0 ? (
-              <p className="font-body text-xs text-[#111111]">
-                No diagnostic events recorded yet.
-              </p>
-            ) : (
-              <ul className="max-h-[260px] overflow-y-auto space-y-1.5 pr-1">
-                {debugEntries.map((entry) => {
-                  const rowBg =
-                    entry.ok === false
-                      ? 'bg-[#FFF6A8]'
-                      : entry.ok === true && entry.category === 'command'
-                        ? 'bg-[#FFE600]'
-                        : 'bg-[#FFFFFF]';
-                  return (
-                    <li
-                      key={entry.id}
-                      className={`p-2 rounded-[12px] border-2 border-[#111111] text-xs font-body text-[#111111] break-words ${rowBg}`}
-                    >
-                      <span className="font-bold tabular-nums mr-1.5">
-                        [{entry.timestamp}]
-                      </span>
-                      <span className="font-label uppercase mr-1.5 px-1.5 py-0.5 rounded-full border border-[#111111] bg-[#FFFFFF]">
-                        {entry.category}
-                      </span>
-                      <span>{entry.message}</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        )}
+        </div>
       </div>
+
+      {showPasteTextModal && (
+        <PasteTextModal
+          title={pasteTextTitle}
+          content={pasteTextContent}
+          onTitleChange={setPasteTextTitle}
+          onContentChange={setPasteTextContent}
+          onClose={() => setShowPasteTextModal(false)}
+          onSubmit={() => handleLoadRawText(pasteTextTitle, pasteTextContent, true)}
+        />
+      )}
     </div>
   );
 }

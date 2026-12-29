@@ -5,6 +5,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { cleanTextDeterministic, describeVisualBlockFallback } from '../core/textCleaner';
 import { fetchAndExtractCourseUrl } from '../core/serverUrlExtractor';
+import { getExploreFeed, openExploreItemAsCourseSource } from './exploreService';
 import {
   consumeDailyTtsQuota,
   enforceDailyAiQuota,
@@ -650,6 +651,132 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
     }
   });
 
+  const modelCooldowns = new Map<string, number>();
+
+  function isUnavailableOrNotFound(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const anyErr = err as { status?: number; code?: number; message?: string };
+    const status = Number(anyErr.status || anyErr.code);
+    const msg = String(anyErr.message || '');
+    return (
+      status === 503 ||
+      status === 500 ||
+      status === 404 ||
+      /UNAVAILABLE|high demand|overloaded|NOT_FOUND/i.test(msg)
+    );
+  }
+
+  async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Model request timed out after ${ms}ms`));
+          }, ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function generateTextWithFallback(
+    ai: GoogleGenAI,
+    params: {
+      primaryModel: string;
+      fallbackModels: string[];
+      prompt: string;
+      systemInstruction: string;
+    }
+  ): Promise<{ response: { text?: string }; modelUsed: string }> {
+    const now = Date.now();
+    const fastSteps: Array<{
+      key: string;
+      model: string;
+      run: () => Promise<{ text?: string }>;
+    }> = [
+      {
+        key: 'models:gemini-3.5-flash-lite',
+        model: 'gemini-3.5-flash-lite',
+        run: async () => {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: 'gemini-3.5-flash-lite',
+              contents: params.prompt,
+              config: {
+                systemInstruction: params.systemInstruction,
+              },
+            }),
+            15000
+          );
+          return { text: response.text };
+        },
+      },
+      {
+        key: 'models:gemini-3.1-flash-lite',
+        model: 'gemini-3.1-flash-lite',
+        run: async () => {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents: params.prompt,
+              config: {
+                systemInstruction: params.systemInstruction,
+              },
+            }),
+            15000
+          );
+          return { text: response.text };
+        },
+      },
+      {
+        key: 'interactions:gemini-3.5-flash-lite',
+        model: 'gemini-3.5-flash-lite',
+        run: async () => {
+          const interaction = await withTimeout(
+            ai.interactions.create({
+              model: 'gemini-3.5-flash-lite',
+              input: params.prompt,
+              system_instruction: params.systemInstruction,
+              store: false,
+            }),
+            15000
+          );
+          return { text: interaction.output_text };
+        },
+      },
+    ];
+
+    const active = fastSteps.filter((s) => (modelCooldowns.get(s.key) || 0) <= now);
+    const ordered = active.length > 0 ? active : fastSteps;
+
+    let lastErr: unknown;
+    for (const step of ordered) {
+      try {
+        const res = await step.run();
+        if (res.text && res.text.trim()) {
+          return { response: res, modelUsed: step.model };
+        }
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          isRateLimitError(err) ||
+          isUnavailableOrNotFound(err) ||
+          /timed out/i.test(msg)
+        ) {
+          modelCooldowns.set(step.key, Date.now() + 30 * 1000);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr || new Error('Odee took too long to respond. Please try again.');
+  }
+
   app.post(
     '/api/expound',
     requireFirebaseAuth,
@@ -663,7 +790,7 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
     }
 
     const ai = getGeminiClient();
-    const { EXPOUND_MODEL } = loadModelsConfig();
+    const { EXPOUND_MODEL, CLEANUP_MODEL } = loadModelsConfig();
     if (!ai) {
       res.status(503).json({
         error: 'GEMINI_API_KEY is not configured in environment variables on the server.',
@@ -688,14 +815,12 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
         .filter(Boolean)
         .join('\n\n');
 
-      const response = await ai.models.generateContent({
-        model: EXPOUND_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a smart, friendly reading assistant speaking directly to a learner on headphones. Explain and fact-check the concept in the target paragraph in warm, conversational spoken language (for example, starting naturally like "Okay, this means..." when helpful), using up-to-date Google Search results when relevant to verify facts or add current context. Keep the explanation under 120 words total. Use short, clear sentences and include one concrete everyday example. Do NOT use bullet lists, numbered lists, headings, URLs, bracketed citations, or markdown formatting. Write continuous spoken prose ready for text-to-speech.',
-          tools: [{ googleSearch: {} }],
-        },
+      const { response, modelUsed } = await generateTextWithFallback(ai, {
+        primaryModel: CLEANUP_MODEL,
+        fallbackModels: ['gemini-helium', EXPOUND_MODEL],
+        prompt,
+        systemInstruction:
+          'You are a smart, friendly reading assistant speaking directly to a learner on headphones. Explain and fact-check the concept in the target paragraph in warm, conversational spoken language (for example, starting naturally like "Okay, this means..." when helpful). Keep the explanation under 120 words total. Use short, clear sentences and include one concrete everyday example. Do NOT use bullet lists, numbered lists, headings, URLs, bracketed citations, or markdown formatting. Write continuous spoken prose ready for text-to-speech.',
       });
 
       const spokenAnswer = cleanTextDeterministic(response.text || '');
@@ -705,7 +830,7 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
         articles: grounding.articles,
         webSearchQueries: grounding.webSearchQueries,
         grounded: grounding.grounded,
-        model: EXPOUND_MODEL,
+        model: modelUsed,
       });
     } catch (err) {
       if (isRateLimitError(err)) {
@@ -728,14 +853,14 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
     enforceUserRateLimit('ai'),
     enforceDailyAiQuota,
     async (req: Request, res: Response) => {
-    const { question, targetParagraph, previousParagraphs, title } = req.body ?? {};
+    const { question, targetParagraph, previousParagraphs, title, mode } = req.body ?? {};
     if (typeof question !== 'string' || !question.trim()) {
       res.status(400).json({ error: 'question is required' });
       return;
     }
 
     const ai = getGeminiClient();
-    const { EXPOUND_MODEL } = loadModelsConfig();
+    const { EXPOUND_MODEL, CLEANUP_MODEL } = loadModelsConfig();
     if (!ai) {
       res.status(503).json({
         error: 'GEMINI_API_KEY is not configured in environment variables on the server.',
@@ -744,30 +869,35 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
       return;
     }
 
+    const hasTargetParagraph =
+      typeof targetParagraph === 'string' && targetParagraph.trim().length > 0;
+    const isGeneralMode = mode === 'general' || !hasTargetParagraph;
+
     const prevList = Array.isArray(previousParagraphs)
       ? previousParagraphs.slice(-5).map((p) => String(p).slice(0, 900))
       : [];
 
     try {
-      const prompt = [
-        `Course: ${typeof title === 'string' ? title.slice(0, 200) : 'Course'}`,
-        prevList.length > 0 ? `Previous paragraphs:\n${prevList.join('\n')}` : '',
-        typeof targetParagraph === 'string'
-          ? `Current paragraph:\n${targetParagraph.slice(0, 1500)}`
-          : '',
-        `Student question: ${question.slice(0, 500)}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const prompt = isGeneralMode
+        ? `User question: ${question.slice(0, 800)}`
+        : [
+            `Reading material: ${typeof title === 'string' ? title.slice(0, 200) : 'Reading'}`,
+            prevList.length > 0 ? `Previous paragraphs:\n${prevList.join('\n')}` : '',
+            `Current paragraph:\n${String(targetParagraph).slice(0, 1500)}`,
+            `Reader question: ${question.slice(0, 500)}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
 
-      const response = await ai.models.generateContent({
-        model: EXPOUND_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'Answer and fact-check the student question directly in plain spoken language in 2 to 4 short sentences, using up-to-date web search results when needed. No markdown, no lists, no URLs, no bracketed citations.',
-          tools: [{ googleSearch: {} }],
-        },
+      const systemInstruction = isGeneralMode
+        ? 'You are Odee, a warm, clear reading and learning companion. Answer the user directly in plain spoken language in 2 to 4 short sentences. Do not pretend a document is open when none was provided. No markdown, no lists, no URLs, no bracketed citations.'
+        : 'You are Odee, a warm, clear reading and learning companion. Answer and fact-check the reader question directly in plain spoken language in 2 to 4 short sentences. No markdown, no lists, no URLs, no bracketed citations.';
+
+      const { response, modelUsed } = await generateTextWithFallback(ai, {
+        primaryModel: CLEANUP_MODEL,
+        fallbackModels: ['gemini-helium', EXPOUND_MODEL],
+        prompt,
+        systemInstruction,
       });
 
       const spokenAnswer = cleanTextDeterministic(response.text || '');
@@ -777,7 +907,7 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
         articles: grounding.articles,
         webSearchQueries: grounding.webSearchQueries,
         grounded: grounding.grounded,
-        model: EXPOUND_MODEL,
+        model: modelUsed,
       });
     } catch (err) {
       if (isRateLimitError(err)) {
@@ -1400,6 +1530,44 @@ export function createApiApp(port = Number(process.env.PORT) || 3000) {
       });
     }
   });
+
+  app.post(
+    '/api/explore',
+    enforceIpRateLimit,
+    async (req: Request, res: Response) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const query = typeof body.query === 'string' ? body.query : undefined;
+        const topic = typeof body.topic === 'string' ? body.topic : undefined;
+        const signals = Array.isArray(body.signals) ? body.signals : undefined;
+        const refresh = body.refresh === true;
+        const feed = await getExploreFeed({ query, topic, signals, refresh });
+        res.json(feed);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Could not load Explore picks right now.';
+        console.error('Explore /api/explore error:', err);
+        res.status(502).json({ error: redactSensitiveText(message) });
+      }
+    }
+  );
+
+  app.post(
+    '/api/explore/open',
+    enforceIpRateLimit,
+    async (req: Request, res: Response) => {
+      try {
+        const item = req.body?.item;
+        const source = await openExploreItemAsCourseSource(item);
+        res.json({ source });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Could not prepare this item for listening.';
+        console.error('Explore /api/explore/open error:', err);
+        res.status(400).json({ error: redactSensitiveText(message) });
+      }
+    }
+  );
 
   return app;
 }

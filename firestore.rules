@@ -29,6 +29,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
@@ -40,6 +44,93 @@ service cloud.firestore {
         data.displayName is string &&
         data.displayName.size() >= 1 &&
         data.displayName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll(['ownerId', 'voice', 'speed', 'volume', 'ttsProvider', 'useAiCleaning', 'darkMode', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'voice', 'speed', 'volume', 'ttsProvider', 'useAiCleaning', 'darkMode', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.voice is string && data.voice.size() >= 1 && data.voice.size() <= 80 &&
+        data.speed is number && data.speed >= 0.5 && data.speed <= 2.0 &&
+        data.volume is number && data.volume >= 0 && data.volume <= 1 &&
+        data.ttsProvider is string && data.ttsProvider in ['auto', 'gemini', 'fish', 'browser'] &&
+        data.useAiCleaning is bool &&
+        data.darkMode is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLibraryItem(data, userId) {
+      return data.keys().hasAll(['ownerId', 'sourceId', 'title', 'sourceType', 'currentParagraph', 'totalParagraphs', 'completed', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'sourceId', 'title', 'sourceType', 'url', 'fileName', 'currentParagraph', 'totalParagraphs', 'completed', 'updatedAtMs', 'finishedAtMs', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 200 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.sourceType is string && data.sourceType in ['website', 'pdf', 'epub'] &&
+        (!('url' in data) || (data.url is string && data.url.size() <= 1000)) &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 300)) &&
+        data.currentParagraph is number && data.currentParagraph >= 0 && data.currentParagraph <= 100000 &&
+        data.totalParagraphs is number && data.totalParagraphs >= 1 && data.totalParagraphs <= 100000 &&
+        data.completed is bool &&
+        data.updatedAtMs is number && data.updatedAtMs >= 0 &&
+        (!('finishedAtMs' in data) || (data.finishedAtMs is number && data.finishedAtMs >= 0)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedNote(data, userId) {
+      return data.keys().hasAll(['ownerId', 'noteId', 'sourceId', 'sourceTitle', 'sourceType', 'paragraphIndex', 'excerpt', 'createdAtMs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'noteId', 'sourceId', 'sourceTitle', 'sourceType', 'sourceUrl', 'paragraphIndex', 'headingContext', 'excerpt', 'createdAtMs', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.noteId is string && data.noteId.size() >= 1 && data.noteId.size() <= 128 &&
+        data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 200 &&
+        data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 300 &&
+        data.sourceType is string && data.sourceType in ['website', 'pdf', 'epub'] &&
+        (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 1000)) &&
+        data.paragraphIndex is number && data.paragraphIndex >= 1 && data.paragraphIndex <= 100000 &&
+        (!('headingContext' in data) || (data.headingContext is string && data.headingContext.size() <= 300)) &&
+        data.excerpt is string && data.excerpt.size() >= 1 && data.excerpt.size() <= 1000 &&
+        data.createdAtMs is number && data.createdAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChatThread(data, userId) {
+      return data.keys().hasAll(['ownerId', 'threadId', 'messages', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'threadId', 'messages', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.threadId is string && data.threadId.size() >= 1 && data.threadId.size() <= 200 &&
+        data.messages is list && data.messages.size() <= 30 &&
+        (data.messages.size() == 0 || data.messages[0] is map) &&
+        data.updatedAtMs is number && data.updatedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuizAttempt(data, userId) {
+      return data.keys().hasAll(['ownerId', 'attemptId', 'sourceId', 'sourceTitle', 'score', 'total', 'completedAtMs', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'attemptId', 'sourceId', 'sourceTitle', 'score', 'total', 'completedAtMs', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.attemptId is string && data.attemptId.size() >= 1 && data.attemptId.size() <= 128 &&
+        data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 200 &&
+        data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 300 &&
+        data.score is number && data.score >= 0 && data.score <= 1000 &&
+        data.total is number && data.total >= 1 && data.total <= 1000 &&
+        data.completedAtMs is number && data.completedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudyDay(data, userId, dateKey) {
+      return data.keys().hasAll(['ownerId', 'dateKey', 'minutes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'dateKey', 'minutes', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.dateKey is string && data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.dateKey == dateKey &&
+        data.minutes is number && data.minutes >= 0 && data.minutes <= 1440 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -62,6 +153,140 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
       allow delete: if false;
+
+      match /sync/{docId} {
+        allow get: if isValidId(userId) && docId == 'settings' && isOwner(userId);
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'settings' &&
+          isOwner(userId) &&
+          isValidUserSettings(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'settings' &&
+          isOwner(userId) &&
+          isValidUserSettings(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['voice', 'speed', 'volume', 'ttsProvider', 'useAiCleaning', 'darkMode', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /library/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isOwner(userId) &&
+          isValidLibraryItem(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isOwner(userId) &&
+          isValidLibraryItem(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().sourceId == existing().sourceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'fileName', 'currentParagraph', 'totalParagraphs', 'completed', 'updatedAtMs', 'finishedAtMs', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(itemId) && isOwner(userId);
+      }
+
+      match /notes/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          isOwner(userId) &&
+          isValidSavedNote(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          isOwner(userId) &&
+          isValidSavedNote(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().noteId == existing().noteId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['excerpt', 'headingContext', 'sourceTitle', 'sourceUrl', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(noteId) && isOwner(userId);
+      }
+
+      match /threads/{threadId} {
+        allow get: if isValidId(userId) && isValidId(threadId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(threadId) &&
+          isOwner(userId) &&
+          isValidChatThread(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(threadId) &&
+          isOwner(userId) &&
+          isValidChatThread(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().threadId == existing().threadId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['messages', 'updatedAtMs', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(threadId) && isOwner(userId);
+      }
+
+      match /quizzes/{attemptId} {
+        allow get: if isValidId(userId) && isValidId(attemptId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(attemptId) &&
+          isOwner(userId) &&
+          isValidQuizAttempt(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(attemptId) && isOwner(userId);
+      }
+
+      match /studyDays/{dateKey} {
+        allow get: if isValidId(userId) && isValidId(dateKey) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(dateKey) &&
+          isOwner(userId) &&
+          isValidStudyDay(incoming(), userId, dateKey) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentUserExists(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(dateKey) &&
+          isOwner(userId) &&
+          isValidStudyDay(incoming(), userId, dateKey) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().dateKey == existing().dateKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['minutes', 'updatedAt']);
+        allow delete: if false;
+      }
     }
   }
 }

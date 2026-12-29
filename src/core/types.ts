@@ -113,6 +113,8 @@ export interface UnfinishedCourseEntry {
   currentParagraph: number;
   totalParagraphs: number;
   updatedAt: number;
+  completed?: boolean;
+  finishedAt?: number;
 }
 
 export interface ServerHealth {
@@ -128,3 +130,77 @@ export interface ServerHealth {
   ttsModel: string;
   voiceStyle?: string;
 }
+
+export interface AssistantMessage {
+  id: string;
+  sender: 'user' | 'assistant';
+  text: string;
+  timestamp: number;
+  source?: CourseSource;
+  sourceId?: string;
+  paragraphIndex?: number;
+  articles?: RelatedArticle[];
+  grounded?: boolean;
+  needsSignIn?: boolean;
+}
+
+export interface QuizAttempt {
+  id: string;
+  sourceId: string;
+  sourceTitle: string;
+  score: number;
+  total: number;
+  completedAt: number;
+}
+
+export interface BookStudyEntry {
+  sourceId: string;
+  sourceTitle: string;
+  minutes: number;
+  lastStudiedAt: number;
+}
+
+export type ExploreTopicId =
+  | 'law'
+  | 'technology'
+  | 'science'
+  | 'philosophy'
+  | 'literature'
+  | 'history'
+  | 'economics'
+  | 'psychology';
+
+export type ExploreItemKind = 'book' | 'paper' | 'essay';
+
+export interface ExploreItem {
+  id: string;
+  kind: ExploreItemKind;
+  title: string;
+  author: string;
+  year?: number;
+  sourceName: string;
+  summary: string;
+  externalUrl: string;
+  coverUrl?: string;
+  subjectTags: string[];
+  accentIndex: number;
+  olKey?: string;
+  wikiTitle?: string;
+  archiveId?: string;
+  readTimeLabel?: string;
+}
+
+export interface ExploreResponse {
+  topic: ExploreTopicId;
+  topicLabel: string;
+  query: string;
+  personalized: boolean;
+  personalizedReason: string;
+  detectedInterests: ExploreTopicId[];
+  featured: ExploreItem | null;
+  books: ExploreItem[];
+  papers: ExploreItem[];
+  essays: ExploreItem[];
+  fetchedAt: number;
+}
+

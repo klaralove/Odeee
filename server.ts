@@ -29,13 +29,13 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Chidera-Odesigo server listening on http://localhost:${PORT}`);
+    console.log(`Odee server listening on http://localhost:${PORT}`);
   });
 }
 
 if (!process.env.VERCEL) {
   startServer().catch((err) => {
-    console.error('Failed to start Chidera-Odesigo server:', err);
+    console.error('Failed to start Odee server:', err);
     process.exit(1);
   });
 }

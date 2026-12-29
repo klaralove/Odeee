@@ -3,8 +3,8 @@ import { addDebugEntry } from './debugLog';
 import { cleanTextDeterministic, splitIntoSentences } from './textCleaner';
 import type { CourseParagraph, LipSyncFrame, TtsProviderPreference } from './types';
 
-const MIN_SPEED = 0.85;
-const MAX_SPEED = 1.15;
+const MIN_SPEED = 0.75;
+const MAX_SPEED = 2.0;
 
 export function clampTtsSpeed(speed: number): number {
   if (!Number.isFinite(speed)) return 1.0;
@@ -142,6 +142,7 @@ export interface AudioSpeakOptions {
   ) => void;
   onRateLimit?: RateLimitCallback;
   onSentenceStart?: (sentenceText: string) => void;
+  onWordProgress?: (info: { spokenText: string; charIndex: number; charLength: number }) => void;
   onVoiceUsed?: (voiceName: string) => void;
 }
 
@@ -203,6 +204,40 @@ function resolveCacheVoiceKey(options: AudioSpeakOptions): string {
     return `browser:${options.getDeviceVoice?.() || 'auto'}`;
   }
   return `gemini:${options.getVoice()}`;
+}
+
+interface WordSlot {
+  startRatio: number;
+  endRatio: number;
+  charIndex: number;
+  charLength: number;
+}
+
+function computeWordSchedule(text: string): WordSlot[] {
+  const slots: Array<{ weight: number; charIndex: number; charLength: number }> = [];
+  const re = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const token = m[0];
+    let weight = Math.max(2, token.replace(/[^a-zA-Z0-9]/g, '').length || token.length);
+    if (/[,;:]$/.test(token)) weight += 3;
+    else if (/[.?!]$/.test(token)) weight += 6;
+    slots.push({ weight, charIndex: m.index, charLength: token.length });
+  }
+  if (slots.length === 0) return [];
+  const totalWeight = slots.reduce((sum, s) => sum + s.weight, 0) || 1;
+  let acc = 0;
+  return slots.map((s) => {
+    const startRatio = acc / totalWeight;
+    acc += s.weight;
+    const endRatio = acc / totalWeight;
+    return {
+      startRatio,
+      endRatio,
+      charIndex: s.charIndex,
+      charLength: s.charLength,
+    };
+  });
 }
 
 export class AudioController {
@@ -523,11 +558,14 @@ export class AudioController {
     speed: number,
     desiredStartTime: number,
     myReqId: number,
-    onLipSync?: (frame: LipSyncFrame) => void
+    onLipSync?: (frame: LipSyncFrame) => void,
+    spokenText?: string,
+    onWordProgress?: AudioSpeakOptions['onWordProgress']
   ): ScheduledPlayback {
     const clampedSpeed = clampTtsSpeed(speed);
     const startTime = Math.max(graph.ctx.currentTime + 0.01, desiredStartTime);
-    const endTime = startTime + audioBuffer.duration / clampedSpeed;
+    const duration = Math.max(0.05, audioBuffer.duration / clampedSpeed);
+    const endTime = startTime + duration;
 
     const source = graph.ctx.createBufferSource();
     source.buffer = audioBuffer;
@@ -536,6 +574,7 @@ export class AudioController {
     this.activeSources.add(source);
 
     let settled = false;
+    let wordRafId: number | null = null;
     let resolveDone!: (ok: boolean) => void;
     const done = new Promise<boolean>((resolve) => {
       resolveDone = resolve;
@@ -544,6 +583,10 @@ export class AudioController {
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
+      if (wordRafId !== null) {
+        cancelAnimationFrame(wordRafId);
+        wordRafId = null;
+      }
       this.activeSources.delete(source);
       this.resolveWaiters.delete(waiter);
       if (this.activeSources.size === 0 || this.requestId !== myReqId) {
@@ -558,6 +601,40 @@ export class AudioController {
 
     if (this.rafId === null) {
       this.startAnalyserLipSyncLoop(graph.ctx, graph.analyser, myReqId, onLipSync);
+    }
+
+    if (spokenText && onWordProgress) {
+      const schedule = computeWordSchedule(spokenText);
+      if (schedule.length > 0) {
+        let lastWordIdx = -1;
+        const trackWord = () => {
+          if (settled || this.requestId !== myReqId) return;
+          const now = graph.ctx.currentTime;
+          if (now >= startTime && now <= endTime) {
+            const ratio = Math.min(1, Math.max(0, (now - startTime) / duration));
+            let foundIdx = schedule.length - 1;
+            for (let k = 0; k < schedule.length; k++) {
+              if (ratio <= schedule[k].endRatio) {
+                foundIdx = k;
+                break;
+              }
+            }
+            if (foundIdx !== lastWordIdx) {
+              lastWordIdx = foundIdx;
+              const slot = schedule[foundIdx];
+              onWordProgress({
+                spokenText,
+                charIndex: slot.charIndex,
+                charLength: slot.charLength,
+              });
+            }
+          }
+          if (!settled && this.requestId === myReqId) {
+            wordRafId = requestAnimationFrame(trackWord);
+          }
+        };
+        wordRafId = requestAnimationFrame(trackWord);
+      }
     }
 
     source.start(startTime);
@@ -680,7 +757,9 @@ export class AudioController {
             options.getSpeed(),
             graph.ctx.currentTime + 0.015,
             reqId,
-            options.onLipSync
+            options.onLipSync,
+            seg.text,
+            options.onWordProgress
           );
         preScheduled = null;
 
@@ -705,7 +784,9 @@ export class AudioController {
               options.getSpeed(),
               playback.endTime,
               reqId,
-              options.onLipSync
+              options.onLipSync,
+              nextSeg.text,
+              options.onWordProgress
             );
           });
         }
@@ -1046,7 +1127,9 @@ export class AudioController {
             params.getSpeed(),
             graph.ctx.currentTime + 0.015,
             reqId,
-            params.onLipSync
+            params.onLipSync,
+            s1Text,
+            params.onWordProgress
           );
           s1EndTime = playback.endTime;
           params.onSentenceStart?.(s1Text);
@@ -1098,7 +1181,9 @@ export class AudioController {
                 params.getSpeed(),
                 s1EndTime,
                 reqId,
-                params.onLipSync
+                params.onLipSync,
+                remainingChunks[0],
+                params.onWordProgress
               );
             });
           }
@@ -1268,7 +1353,9 @@ export class AudioController {
               options.getSpeed(),
               graph.ctx.currentTime + 0.015,
               reqId,
-              options.onLipSync
+              options.onLipSync,
+              segText,
+              options.onWordProgress
             );
           preScheduled = null;
         }
@@ -1299,7 +1386,9 @@ export class AudioController {
               options.getSpeed(),
               endTime,
               reqId,
-              options.onLipSync
+              options.onLipSync,
+              nextSeg.text,
+              options.onWordProgress
             );
           });
         }
@@ -1470,9 +1559,20 @@ export class AudioController {
     const parts = splitIntoSentences(text);
     const sentences = parts.length > 0 ? parts : [text];
 
+    let searchCursor = 0;
     for (const sentence of sentences) {
       if (this.requestId !== myReqId) return false;
-      const ok = await this.speakSingleUtterance(sentence, voice, options, myReqId);
+      const foundOffset = text.indexOf(sentence, searchCursor);
+      const baseOffset = foundOffset >= 0 ? foundOffset : searchCursor;
+      searchCursor = baseOffset + sentence.length;
+      const ok = await this.speakSingleUtterance(
+        sentence,
+        voice,
+        options,
+        myReqId,
+        text,
+        baseOffset
+      );
       if (!ok || this.requestId !== myReqId) return false;
     }
     return this.requestId === myReqId;
@@ -1482,7 +1582,9 @@ export class AudioController {
     text: string,
     voice: string,
     options: AudioSpeakOptions,
-    myReqId: number
+    myReqId: number,
+    fullChunkText?: string,
+    chunkOffset = 0
   ): Promise<boolean> {
     return new Promise((resolve) => {
       if (
@@ -1517,17 +1619,91 @@ export class AudioController {
       this.synthWordAt = performance.now();
       this.smoothedSpread = 0;
 
-      utterance.onboundary = () => {
+      const spokenReference = fullChunkText || text;
+      const schedule = options.onWordProgress ? computeWordSchedule(text) : [];
+      let receivedRealBoundary = false;
+      let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+      let fallbackStartedAt = performance.now();
+
+      // Emit first word immediately on start
+      if (options.onWordProgress && schedule.length > 0) {
+        options.onWordProgress({
+          spokenText: spokenReference,
+          charIndex: chunkOffset + schedule[0].charIndex,
+          charLength: schedule[0].charLength,
+        });
+      }
+
+      utterance.onstart = () => {
+        fallbackStartedAt = performance.now();
+      };
+
+      utterance.onboundary = (event) => {
         this.synthWordPeak = 0.4 + Math.random() * 0.5;
         this.synthWordAt = performance.now();
         this.smoothedSpread = (Math.random() - 0.5) * 0.8;
+
+        if (options.onWordProgress && (event.name === 'word' || typeof event.charIndex === 'number')) {
+          receivedRealBoundary = true;
+          if (fallbackTimer !== null) {
+            clearInterval(fallbackTimer);
+            fallbackTimer = null;
+          }
+          const idx = Math.max(0, event.charIndex || 0);
+          const rest = text.slice(idx);
+          const wordMatch = rest.match(/^\S+/);
+          const len = event.charLength && event.charLength > 0 ? event.charLength : wordMatch?.[0].length || 1;
+          options.onWordProgress({
+            spokenText: spokenReference,
+            charIndex: chunkOffset + idx,
+            charLength: len,
+          });
+        }
       };
+
+      // Smooth fallback estimator for OS voices that do not emit onboundary events
+      if (options.onWordProgress && schedule.length > 1) {
+        const estimatedTotalMs = Math.max(600, (text.length * 60) / speed);
+        let lastFallbackIdx = 0;
+        fallbackTimer = setInterval(() => {
+          if (settled || receivedRealBoundary || this.requestId !== myReqId) {
+            if (fallbackTimer !== null) {
+              clearInterval(fallbackTimer);
+              fallbackTimer = null;
+            }
+            return;
+          }
+          const elapsed = performance.now() - fallbackStartedAt;
+          if (elapsed < 320) return;
+          const ratio = Math.min(1, elapsed / estimatedTotalMs);
+          let nextIdx = schedule.length - 1;
+          for (let k = 0; k < schedule.length; k++) {
+            if (ratio <= schedule[k].endRatio) {
+              nextIdx = k;
+              break;
+            }
+          }
+          if (nextIdx !== lastFallbackIdx) {
+            lastFallbackIdx = nextIdx;
+            const slot = schedule[nextIdx];
+            options.onWordProgress?.({
+              spokenText: spokenReference,
+              charIndex: chunkOffset + slot.charIndex,
+              charLength: slot.charLength,
+            });
+          }
+        }, 70);
+      }
 
       let settled = false;
       let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
+        if (fallbackTimer !== null) {
+          clearInterval(fallbackTimer);
+          fallbackTimer = null;
+        }
         if (watchdogTimer !== null) {
           clearTimeout(watchdogTimer);
           watchdogTimer = null;

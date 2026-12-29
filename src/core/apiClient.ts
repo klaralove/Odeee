@@ -3,6 +3,8 @@ import { getFreshIdToken } from './firebase';
 import type {
   CourseParagraph,
   CourseSource,
+  ExploreItem,
+  ExploreResponse,
   ExpoundResult,
   QuizQuestion,
   RelatedArticle,
@@ -15,6 +17,25 @@ function apiUrl(baseUrl: string, path: string): string {
 }
 
 export type RateLimitCallback = (notice: string | null) => void;
+
+export class ApiRequestError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(`HTTP ${status}: ${message}`);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
+export function isAuthError(err: unknown): boolean {
+  if (err instanceof ApiRequestError) {
+    return err.status === 401 || err.status === 403;
+  }
+  if (err instanceof Error) {
+    return /^HTTP (401|403)\b/i.test(err.message);
+  }
+  return false;
+}
 
 const knownModels = {
   cleanup: 'gemini-3.1-flash-lite',
@@ -368,14 +389,16 @@ export async function requestQuestionAnswer(
   baseUrl: string,
   params: {
     question: string;
-    targetParagraph: CourseParagraph;
-    previousParagraphs: CourseParagraph[];
-    title: string;
+    targetParagraph?: CourseParagraph;
+    previousParagraphs?: CourseParagraph[];
+    title?: string;
+    mode?: 'general' | 'reading';
     signal?: AbortSignal;
     onRateLimit?: RateLimitCallback;
   }
 ): Promise<ExpoundApiResponse> {
   try {
+    const mode = params.mode ?? (params.targetParagraph ? 'reading' : 'general');
     const res = await fetchWithRateLimitRetry(
       apiUrl(baseUrl, '/api/answer-question'),
       {
@@ -383,9 +406,10 @@ export async function requestQuestionAnswer(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: params.question,
-          targetParagraph: params.targetParagraph.rawText,
-          previousParagraphs: params.previousParagraphs.map((p) => p.rawText),
+          targetParagraph: params.targetParagraph?.rawText,
+          previousParagraphs: (params.previousParagraphs ?? []).map((p) => p.rawText),
           title: params.title,
+          mode,
         }),
         signal: params.signal,
       },
@@ -403,7 +427,7 @@ export async function requestQuestionAnswer(
         `${errInfo.model} (answer-question) · failure (HTTP ${errInfo.status}): ${errInfo.message}`,
         false
       );
-      throw new Error(`HTTP ${errInfo.status}: ${errInfo.message}`);
+      throw new ApiRequestError(errInfo.status, errInfo.message);
     }
     const data = (await res.json()) as {
       spokenAnswer: string;
@@ -892,6 +916,58 @@ export function sanitizeExternalUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+export async function fetchExploreFeed(
+  baseUrl: string,
+  params: {
+    query?: string;
+    topic?: string;
+    signals?: string[];
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<ExploreResponse> {
+  const res = await fetch(apiUrl(baseUrl, '/api/explore'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: params.query || '',
+      topic: params.topic || '',
+      signals: (params.signals || []).slice(0, 10),
+      refresh: Boolean(params.refresh),
+    }),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    const errInfo = await parseErrorResponse(res, 'explore', 'Could not load Explore');
+    throw new ApiRequestError(errInfo.status, errInfo.message);
+  }
+  return (await res.json()) as ExploreResponse;
+}
+
+export async function openExploreItemWithServer(
+  baseUrl: string,
+  item: ExploreItem,
+  signal?: AbortSignal
+): Promise<CourseSource> {
+  const res = await fetch(apiUrl(baseUrl, '/api/explore/open'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const errInfo = await parseErrorResponse(res, 'explore', 'Could not open item');
+    throw new ApiRequestError(errInfo.status, errInfo.message);
+  }
+  const data = (await res.json()) as { source?: CourseSource; error?: string };
+  if (!data.source || !Array.isArray(data.source.paragraphs)) {
+    throw new Error(data.error || 'No readable content available for this item.');
+  }
+  return data.source;
 }
 
 export type { ExpoundResult };

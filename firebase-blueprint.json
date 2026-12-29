@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Minimal non-PII user profile record used for connection check and account tracking.",
+      "description": "Minimal non-PII user profile record used for account tracking and subcollection master gate.",
       "type": "object",
       "properties": {
         "uid": {
@@ -30,12 +30,173 @@
         }
       },
       "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Synced playback and voice preferences across web app and Chrome extension.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "voice": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "speed": { "type": "number" },
+        "volume": { "type": "number" },
+        "ttsProvider": { "type": "string", "enum": ["auto", "gemini", "fish", "browser"] },
+        "useAiCleaning": { "type": "boolean" },
+        "darkMode": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "voice", "speed", "volume", "ttsProvider", "useAiCleaning", "darkMode", "createdAt", "updatedAt"]
+    },
+    "LibraryItem": {
+      "title": "LibraryItem",
+      "description": "Synced reading item metadata and exact section progress.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceType": { "type": "string", "enum": ["website", "pdf", "epub"] },
+        "url": { "type": "string", "maxLength": 1000 },
+        "fileName": { "type": "string", "maxLength": 300 },
+        "currentParagraph": { "type": "number" },
+        "totalParagraphs": { "type": "number" },
+        "completed": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" },
+        "finishedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "sourceId", "title", "sourceType", "currentParagraph", "totalParagraphs", "completed", "updatedAtMs", "createdAt", "updatedAt"]
+    },
+    "SavedNote": {
+      "title": "SavedNote",
+      "description": "Synced note or highlight linked to a specific book section.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noteId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceType": { "type": "string", "enum": ["website", "pdf", "epub"] },
+        "sourceUrl": { "type": "string", "maxLength": 1000 },
+        "paragraphIndex": { "type": "number" },
+        "headingContext": { "type": "string", "maxLength": 300 },
+        "excerpt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "noteId", "sourceId", "sourceTitle", "sourceType", "paragraphIndex", "excerpt", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Synced Ask Odee conversation thread scoped per book or general chat.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "messages": { "type": "array" },
+        "updatedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "threadId", "messages", "updatedAtMs", "createdAt", "updatedAt"]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Synced quiz score record linked to a book.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attemptId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "score": { "type": "number" },
+        "total": { "type": "number" },
+        "completedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "attemptId", "sourceId", "sourceTitle", "score", "total", "completedAtMs", "createdAt", "updatedAt"]
+    },
+    "StudyDay": {
+      "title": "StudyDay",
+      "description": "Daily reading minutes total keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "minutes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "dateKey", "minutes", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private per-user profile document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/sync/settings": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Synced playback and voice settings."
+    },
+    "/users/{userId}/library/{itemId}": {
+      "schema": { "$ref": "#/entities/LibraryItem" },
+      "description": "Synced library entries and exact reading positions."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/SavedNote" },
+      "description": "Synced saved notes and highlights."
+    },
+    "/users/{userId}/threads/{threadId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Synced Ask Odee per-book chat threads."
+    },
+    "/users/{userId}/quizzes/{attemptId}": {
+      "schema": { "$ref": "#/entities/QuizAttempt" },
+      "description": "Synced quiz history records."
+    },
+    "/users/{userId}/studyDays/{dateKey}": {
+      "schema": { "$ref": "#/entities/StudyDay" },
+      "description": "Synced daily study minutes."
     }
   }
 }
